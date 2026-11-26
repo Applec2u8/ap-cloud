@@ -6,3 +6,9 @@ verify_jwt = false
 
 [functions.resolve-alias]
 verify_jwt = false
+
+[functions.repo-commit-download]
+verify_jwt = false
+
+[functions.repo-commit-upload]
+verify_jwt = false

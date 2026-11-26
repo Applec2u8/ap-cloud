@@ -1,0 +1,620 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import { supabase, supabaseUrl } from '../supabaseClient';
+import type { RepoCommitLink, RepoCommitLinkType } from '../supabaseClient';
+import { cn } from '@/lib/utils';
+import {
+  GitCommit, Download, Upload, Copy, Check, RefreshCw, Trash2,
+  Plus, Loader2, ShieldAlert, AlertTriangle, CheckCircle2,
+  ExternalLink, Eye, EyeOff, Terminal, ChevronDown, Lock,
+} from 'lucide-react';
+
+interface Props {
+  repoId: string;
+  repoName: string;
+  isAdmin?: boolean;
+}
+
+function generateSecureToken(prefix: 'apdl' | 'apul'): string {
+  const bytes = new Uint8Array(18);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return `${prefix}_${hex}`;
+}
+
+function maskTokenUrl(url: string, token: string): string {
+  if (token.length <= 10) return url.replace(token, '••••••••');
+  const visible = `${token.slice(0, 7)}••••••••••••${token.slice(-4)}`;
+  return url.replace(token, visible);
+}
+
+const formatDateTime = (iso: string) =>
+  new Date(iso).toLocaleString('en-US', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+const InlineAlert: React.FC<{ type: 'success' | 'error'; msg: string }> = ({ type, msg }) => (
+  <div
+    className={cn(
+      'flex items-center gap-2 rounded-lg border px-3 py-2 text-xs',
+      type === 'success'
+        ? 'border-green-500/30 bg-green-500/10 text-green-600 dark:text-green-400'
+        : 'border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400',
+    )}
+  >
+    {type === 'success' ? (
+      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+    ) : (
+      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+    )}
+    <span>{msg}</span>
+  </div>
+);
+
+interface LatestCommitInfo {
+  commit_hash: string;
+  message: string;
+  created_at: string;
+}
+
+const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) => {
+  const [links, setLinks] = useState<Record<RepoCommitLinkType, RepoCommitLink | null>>({
+    download: null,
+    upload: null,
+  });
+  const [latestCommit, setLatestCommit] = useState<LatestCommitInfo | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [refreshingCommit, setRefreshingCommit] = useState(false);
+  const [busyType, setBusyType] = useState<RepoCommitLinkType | null>(null);
+  const [copiedType, setCopiedType] = useState<RepoCommitLinkType | null>(null);
+  const [copiedSnippet, setCopiedSnippet] = useState<'curl' | 'json' | null>(null);
+  const [revealUploadUrl, setRevealUploadUrl] = useState(false);
+  const [showUsage, setShowUsage] = useState(false);
+  const [alert, setAlert] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
+
+  const showAlert = (type: 'success' | 'error', msg: string) => {
+    setAlert({ type, msg });
+    setTimeout(() => setAlert(null), 5000);
+  };
+
+  const fetchLatestCommit = useCallback(async () => {
+    const { data: commitData } = await supabase
+      .from('commits')
+      .select('commit_hash, message, created_at')
+      .eq('repo_id', repoId)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    setLatestCommit((commitData as LatestCommitInfo | null) ?? null);
+  }, [repoId]);
+
+  const handleRefreshCommit = async () => {
+    setRefreshingCommit(true);
+    await fetchLatestCommit();
+    setRefreshingCommit(false);
+  };
+
+  const fetchLinks = useCallback(async () => {
+    if (!isAdmin) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    const [{ data, error }] = await Promise.all([
+      supabase
+        .from('repo_commit_links')
+        .select('*')
+        .eq('repository_id', repoId),
+      fetchLatestCommit(),
+    ]);
+
+    if (error) {
+      showAlert('error', `Failed to load commit links: ${error.message}`);
+      setLoading(false);
+      return;
+    }
+
+    const mapped: Record<RepoCommitLinkType, RepoCommitLink | null> = {
+      download: null,
+      upload: null,
+    };
+    for (const row of (data ?? []) as RepoCommitLink[]) {
+      if (row.link_type === 'download' || row.link_type === 'upload') {
+        mapped[row.link_type] = row;
+      }
+    }
+    setLinks(mapped);
+    setLoading(false);
+  }, [repoId, isAdmin, fetchLatestCommit]);
+
+  useEffect(() => {
+    void fetchLinks();
+  }, [fetchLinks]);
+
+  const handleGenerate = async (linkType: RepoCommitLinkType) => {
+    setBusyType(linkType);
+    const token = generateSecureToken(linkType === 'download' ? 'apdl' : 'apul');
+    const { data, error } = await supabase
+      .from('repo_commit_links')
+      .upsert(
+        {
+          repository_id: repoId,
+          link_type: linkType,
+          token,
+          is_active: true,
+        },
+        { onConflict: 'repository_id,link_type' },
+      )
+      .select('*')
+      .single();
+
+    setBusyType(null);
+    if (error) {
+      showAlert('error', `Failed to generate ${linkType} link: ${error.message}`);
+      return;
+    }
+    setLinks((prev) => ({ ...prev, [linkType]: data as RepoCommitLink }));
+    showAlert(
+      'success',
+      linkType === 'download'
+        ? 'Direct Download Commit Link generated.'
+        : 'Direct Upload Commit Link generated.',
+    );
+  };
+
+  const handleRegenerate = async (linkType: RepoCommitLinkType) => {
+    const label = linkType === 'download' ? 'Direct Download' : 'Direct Upload';
+    if (
+      !window.confirm(
+        `Regenerate ${label} Commit Link? The previous URL/token will stop working immediately.`,
+      )
+    ) {
+      return;
+    }
+    await handleGenerate(linkType);
+  };
+
+  const handleDelete = async (linkType: RepoCommitLinkType) => {
+    const existing = links[linkType];
+    if (!existing) return;
+    const label = linkType === 'download' ? 'Direct Download' : 'Direct Upload';
+    if (
+      !window.confirm(
+        `Delete ${label} Commit Link? Any apps or scripts using this URL will lose access.`,
+      )
+    ) {
+      return;
+    }
+
+    setBusyType(linkType);
+    const { error } = await supabase.from('repo_commit_links').delete().eq('id', existing.id);
+    setBusyType(null);
+
+    if (error) {
+      showAlert('error', `Failed to delete ${linkType} link: ${error.message}`);
+      return;
+    }
+    setLinks((prev) => ({ ...prev, [linkType]: null }));
+    showAlert('success', `${label} Commit Link deleted.`);
+  };
+
+  const handleCopy = async (url: string, linkType: RepoCommitLinkType) => {
+    await navigator.clipboard.writeText(url);
+    setCopiedType(linkType);
+    setTimeout(() => setCopiedType(null), 2000);
+  };
+
+  const handleCopySnippet = async (text: string, key: 'curl' | 'json') => {
+    await navigator.clipboard.writeText(text);
+    setCopiedSnippet(key);
+    setTimeout(() => setCopiedSnippet(null), 2000);
+  };
+
+  const downloadLink = links.download;
+  const uploadLink = links.upload;
+
+  const downloadUrl = downloadLink
+    ? `${supabaseUrl}/functions/v1/repo-commit-download?repo_id=${repoId}&token=${downloadLink.token}`
+    : '';
+  const uploadUrl = uploadLink
+    ? `${supabaseUrl}/functions/v1/repo-commit-upload?repo_id=${repoId}&token=${uploadLink.token}`
+    : '';
+
+  const curlExample = uploadUrl
+    ? `curl -X POST "${uploadUrl}" \\\n  -F "file=@./project.zip" \\\n  -F "message=Background sync from app"`
+    : '';
+
+  const jsonExample = uploadUrl
+    ? `curl -X POST "${uploadUrl}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"message":"Auto commit","files":[{"path":"README.md","content":"# Updated"}]}'`
+    : '';
+
+  return (
+    <div className="flex flex-col gap-4">
+      {/* Section header */}
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="text-sm font-bold flex items-center gap-2">
+            <GitCommit className="h-4 w-4 text-emerald-500" />
+            Repo Commit Links
+          </h2>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            Edge Function endpoints for <strong>{repoName}</strong> — download filtered commit
+            archives or push new commits automatically in the background.
+          </p>
+        </div>
+      </div>
+
+      {alert && <InlineAlert type={alert.type} msg={alert.msg} />}
+
+      {!isAdmin ? (
+        <div className="rounded-lg border border-blue-500/20 bg-blue-500/5 px-4 py-3 text-sm flex items-start gap-2.5">
+          <ShieldAlert className="h-4 w-4 text-blue-500 mt-0.5 shrink-0" />
+          <div>
+            <p className="font-semibold text-blue-600 dark:text-blue-400">Admin Access Required</p>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              Commit direct download and background upload tokens are restricted to repository
+              administrators.
+            </p>
+          </div>
+        </div>
+      ) : loading ? (
+        <div className="flex flex-col items-center gap-3 py-12 text-muted-foreground">
+          <Loader2 className="h-7 w-7 animate-spin" />
+          <span className="text-sm">Loading repo commit links…</span>
+        </div>
+      ) : (
+        <div className="grid gap-4">
+          {/* ── Card 1: Direct Download Commit Link ── */}
+          <div className="rounded-xl border border-border/60 bg-card overflow-hidden transition-all hover:border-emerald-500/40">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4">
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-emerald-500/25 bg-emerald-500/10">
+                  <Download className="h-4 w-4 text-emerald-500" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-sm font-bold text-foreground">
+                      Direct Download Commit Link
+                    </h3>
+                    <span className="text-[10px] font-bold uppercase tracking-wider rounded-full border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 px-2 py-0.5">
+                      GET · ZIP
+                    </span>
+                  </div>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    Streams the latest commit (or <code className="font-mono">&amp;commit=&lt;hash&gt;</code>)
+                    as a <code className="font-mono">.zip</code> while strictly excluding Private
+                    files and folders.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0 justify-end">
+                {downloadLink ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopy(downloadUrl, 'download')}
+                      className="flex h-8 items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 text-xs font-bold text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300 transition whitespace-nowrap"
+                    >
+                      {copiedType === 'download' ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-500" />
+                          Copied!
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          Copy URL
+                        </>
+                      )}
+                    </button>
+                    <a
+                      href={downloadUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      title="Test direct download"
+                      className="flex h-8 w-8 items-center justify-center rounded-full border border-border/50 text-muted-foreground hover:bg-accent hover:text-foreground transition"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => void handleRegenerate('download')}
+                      disabled={busyType === 'download'}
+                      title="Regenerate token"
+                      className="flex h-8 w-8 items-center justify-center rounded-full border border-border/50 text-muted-foreground hover:bg-accent hover:text-foreground transition disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={cn('h-3.5 w-3.5', busyType === 'download' && 'animate-spin')}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDelete('download')}
+                      disabled={busyType === 'download'}
+                      title="Delete link"
+                      className="flex h-8 w-8 items-center justify-center rounded-full border border-red-400/30 bg-red-500/10 text-red-500 hover:bg-red-500/20 transition disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerate('download')}
+                    disabled={busyType === 'download'}
+                    className="flex items-center gap-1.5 rounded-full bg-emerald-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 transition shadow-sm disabled:opacity-60"
+                  >
+                    {busyType === 'download' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Plus className="h-3.5 w-3.5" />
+                    )}
+                    Generate Download Link
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {downloadLink && (
+              <div className="border-t border-border/40 bg-muted/20 dark:bg-muted/10 px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400 truncate select-all">
+                  {downloadUrl}
+                </span>
+                <span className="text-[10px] text-muted-foreground shrink-0">
+                  {downloadLink.last_used_at
+                    ? `Last used ${formatDateTime(downloadLink.last_used_at)}`
+                    : `Created ${formatDateTime(downloadLink.created_at)}`}
+                </span>
+              </div>
+            )}
+
+            {/* Resolved Latest Commit (HEAD) indicator */}
+            <div className="border-t border-border/40 bg-muted/10 px-4 py-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <GitCommit className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground shrink-0">
+                  Latest Commit:
+                </span>
+                {latestCommit ? (
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-1.5 py-0.5 rounded shrink-0">
+                      {latestCommit.commit_hash.slice(0, 7)}
+                    </span>
+                    <span
+                      className="text-xs font-medium text-foreground truncate"
+                      title={latestCommit.message}
+                    >
+                      {latestCommit.message}
+                    </span>
+                    <span className="hidden md:inline text-[10px] text-muted-foreground shrink-0">
+                      ({formatDateTime(latestCommit.created_at)})
+                    </span>
+                  </div>
+                ) : (
+                  <span className="text-xs text-amber-600 dark:text-amber-400">
+                    No commits found in this repository yet
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleRefreshCommit()}
+                disabled={refreshingCommit}
+                title="Refresh latest commit"
+                className="flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition shrink-0 disabled:opacity-50"
+              >
+                <RefreshCw className={cn('h-3 w-3', refreshingCommit && 'animate-spin')} />
+                <span className="hidden sm:inline">Refresh</span>
+              </button>
+            </div>
+          </div>
+
+          {/* ── Card 2: Direct Upload Commit Link ── */}
+          <div className="rounded-xl border border-border/60 bg-card overflow-hidden transition-all hover:border-purple-500/40">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4">
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-purple-500/25 bg-purple-500/10">
+                  <Upload className="h-4 w-4 text-purple-500" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-sm font-bold text-foreground">
+                      Direct Upload Commit Link
+                    </h3>
+                    <span className="text-[10px] font-bold uppercase tracking-wider rounded-full border border-purple-500/30 bg-purple-500/10 text-purple-600 dark:text-purple-400 px-2 py-0.5">
+                      POST · API
+                    </span>
+                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                      <Lock className="h-2.5 w-2.5" />
+                      Secret Token
+                    </span>
+                  </div>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    Background upload endpoint for external apps or scripts to push a{' '}
+                    <code className="font-mono">.zip</code>, multipart files, or JSON and create a
+                    new commit automatically.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0 justify-end">
+                {uploadLink ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopy(uploadUrl, 'upload')}
+                      className="flex h-8 items-center gap-1.5 rounded-full border border-purple-500/30 bg-purple-500/10 px-3 text-xs font-bold text-purple-700 hover:bg-purple-500/20 dark:text-purple-300 transition whitespace-nowrap"
+                    >
+                      {copiedType === 'upload' ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-500" />
+                          Copied!
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          Copy URL
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRevealUploadUrl((v) => !v)}
+                      title={revealUploadUrl ? 'Hide token' : 'Reveal token'}
+                      className="flex h-8 w-8 items-center justify-center rounded-full border border-border/50 text-muted-foreground hover:bg-accent hover:text-foreground transition"
+                    >
+                      {revealUploadUrl ? (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleRegenerate('upload')}
+                      disabled={busyType === 'upload'}
+                      title="Regenerate token"
+                      className="flex h-8 w-8 items-center justify-center rounded-full border border-border/50 text-muted-foreground hover:bg-accent hover:text-foreground transition disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={cn('h-3.5 w-3.5', busyType === 'upload' && 'animate-spin')}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDelete('upload')}
+                      disabled={busyType === 'upload'}
+                      title="Delete link"
+                      className="flex h-8 w-8 items-center justify-center rounded-full border border-red-400/30 bg-red-500/10 text-red-500 hover:bg-red-500/20 transition disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerate('upload')}
+                    disabled={busyType === 'upload'}
+                    className="flex items-center gap-1.5 rounded-full bg-purple-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-purple-700 transition shadow-sm disabled:opacity-60"
+                  >
+                    {busyType === 'upload' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Plus className="h-3.5 w-3.5" />
+                    )}
+                    Generate Upload Link
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {uploadLink && (
+              <>
+                <div className="border-t border-border/40 bg-muted/20 dark:bg-muted/10 px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] text-purple-600 dark:text-purple-400 truncate">
+                    {revealUploadUrl ? uploadUrl : maskTokenUrl(uploadUrl, uploadLink.token)}
+                  </span>
+                  <span className="text-[10px] text-muted-foreground shrink-0">
+                    {uploadLink.last_used_at
+                      ? `Last used ${formatDateTime(uploadLink.last_used_at)}`
+                      : `Created ${formatDateTime(uploadLink.created_at)}`}
+                  </span>
+                </div>
+
+                {/* Collapsible API usage examples */}
+                <div className="border-t border-border/40">
+                  <button
+                    type="button"
+                    onClick={() => setShowUsage((u) => !u)}
+                    className="flex w-full items-center justify-between px-4 py-2 text-[11px] font-semibold text-muted-foreground hover:text-foreground hover:bg-muted/30 transition"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Terminal className="h-3.5 w-3.5" />
+                      Background Upload API Examples (multipart / JSON)
+                    </span>
+                    <ChevronDown
+                      className={cn('h-3.5 w-3.5 transition-transform', showUsage && 'rotate-180')}
+                    />
+                  </button>
+
+                  {showUsage && (
+                    <div className="px-4 pb-4 pt-2 space-y-3 border-t border-border/30 bg-muted/10">
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                            Multipart ZIP Upload
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopySnippet(curlExample, 'curl')}
+                            className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground"
+                          >
+                            {copiedSnippet === 'curl' ? (
+                              <>
+                                <Check className="h-2.5 w-2.5 text-emerald-500" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-2.5 w-2.5" />
+                                Copy
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <pre className="rounded-md bg-[#0d1117] border border-white/10 p-2.5 text-[10px] font-mono text-[#7ee787] overflow-x-auto">
+                          {revealUploadUrl
+                            ? curlExample
+                            : maskTokenUrl(curlExample, uploadLink.token)}
+                        </pre>
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                            JSON Files Upload
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopySnippet(jsonExample, 'json')}
+                            className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground"
+                          >
+                            {copiedSnippet === 'json' ? (
+                              <>
+                                <Check className="h-2.5 w-2.5 text-emerald-500" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-2.5 w-2.5" />
+                                Copy
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <pre className="rounded-md bg-[#0d1117] border border-white/10 p-2.5 text-[10px] font-mono text-blue-300 overflow-x-auto">
+                          {revealUploadUrl
+                            ? jsonExample
+                            : maskTokenUrl(jsonExample, uploadLink.token)}
+                        </pre>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default RepoCommitLinksManager;

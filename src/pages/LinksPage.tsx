@@ -4,10 +4,11 @@ import { useRepo } from '../context/RepoContext';
 import { supabaseUrl } from '../supabaseClient';
 import ThemeSwitcher from '../components/ThemeSwitcher';
 import LinkAliasesManager from '../components/LinkAliasesManager';
+import RepoCommitLinksManager from '../components/RepoCommitLinksManager';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import {
-  ArrowLeft, Tag, Settings, Link as LinkIcon, Loader2, Code,
+  ArrowLeft, Tag, Settings, Link as LinkIcon, Loader2, Code, GitCommit,
 } from 'lucide-react';
 import { useAdmin } from '../hooks/useAdmin';
 
@@ -102,11 +103,11 @@ const LinksPage: React.FC = () => {
           <div className="mb-6">
             <h1 className="text-lg font-bold flex items-center gap-2">
               <LinkIcon className="h-4 w-4 text-blue-500" />
-              Link Aliases
+              Repository Links
             </h1>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              Permanent proxy URLs for <strong>{resolvedRepo}</strong>. Embed these in your client apps
-              — they never change even when the underlying release URL does.
+              Manage permanent proxy aliases for <strong>Releases</strong> and direct Edge Function
+              endpoints for <strong>Repo Commits</strong> in <strong>{resolvedRepo}</strong>.
             </p>
           </div>
 
@@ -117,11 +118,37 @@ const LinksPage: React.FC = () => {
               <span className="text-sm">Loading repository…</span>
             </div>
           ) : (
-            <LinkAliasesManager
-              repoId={repoInfo.id}
-              edgeFunctionUrl={edgeFunctionUrl}
-              isAdmin={isAdmin}
-            />
+            <div className="flex flex-col gap-10">
+              {/* ── Category 1: Releases (Existing Link Aliases) ── */}
+              <section aria-labelledby="links-releases-heading" className="flex flex-col gap-3">
+                <div className="flex items-center gap-2 border-b border-border/50 pb-2">
+                  <Tag className="h-4 w-4 text-blue-500" />
+                  <h2 id="links-releases-heading" className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                    Releases
+                  </h2>
+                </div>
+                <LinkAliasesManager
+                  repoId={repoInfo.id}
+                  edgeFunctionUrl={edgeFunctionUrl}
+                  isAdmin={isAdmin}
+                />
+              </section>
+
+              {/* ── Category 2: Repo Commit (Direct Download & Direct Upload) ── */}
+              <section aria-labelledby="links-repo-commit-heading" className="flex flex-col gap-3">
+                <div className="flex items-center gap-2 border-b border-border/50 pb-2">
+                  <GitCommit className="h-4 w-4 text-emerald-500" />
+                  <h2 id="links-repo-commit-heading" className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                    Repo Commit
+                  </h2>
+                </div>
+                <RepoCommitLinksManager
+                  repoId={repoInfo.id}
+                  repoName={repoInfo.name}
+                  isAdmin={isAdmin}
+                />
+              </section>
+            </div>
           )}
 
         </div>

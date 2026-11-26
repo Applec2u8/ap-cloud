@@ -30,3 +30,17 @@ export interface LinkAlias {
   updated_at: string;
 }
 
+export type RepoCommitLinkType = 'download' | 'upload';
+
+export interface RepoCommitLink {
+  id: string;
+  repository_id: string;
+  link_type: RepoCommitLinkType;
+  token: string;
+  is_active: boolean;
+  description: string | null;
+  last_used_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
