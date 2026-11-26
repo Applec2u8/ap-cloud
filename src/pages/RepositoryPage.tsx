@@ -17,7 +17,7 @@ import { parseUA } from '../lib/uaParser';
 import {
   GitBranch, Copy, Clock, CheckCircle2, Code, BookOpen,
   ArrowLeft, ChevronDown, GitCommit, History, Download,
-  Loader2, FolderOpen, AlertCircle, RefreshCw, Settings, Tag, LinkIcon, FileText
+  Loader2, FolderOpen, AlertCircle, RefreshCw, Settings, Tag, LinkIcon, FileText, Trash2
 } from 'lucide-react';
 import { useAdmin } from '../hooks/useAdmin';
 import { useFileVisibility } from '../hooks/useFileVisibility';
@@ -41,7 +41,7 @@ const RepositoryPage: React.FC = () => {
   const {
     repoInfo, commits, activeCommit, files,
     loadingRepo, loadingFiles, repoError, filesError,
-    loadRepo, loadCommits, loadFiles,
+    loadRepo, loadCommits, loadFiles, clearActiveCommit, setCommits,
   } = useRepo();
   const { isAdmin } = useAdmin();
   const { visibilityMap, setVisibility } = useFileVisibility(repoInfo?.id);
@@ -49,6 +49,7 @@ const RepositoryPage: React.FC = () => {
   const [showQuickSetup, setShowQuickSetup] = useState(false);
   const [activeTab, setActiveTab] = useState<'files' | 'history'>('files');
   const [copied, setCopied] = useState(false);
+  const [deletingCommitId, setDeletingCommitId] = useState<string | null>(null);
   const [expandedMdFiles, setExpandedMdFiles] = useState<Set<string>>(new Set(['readme.md']));
   // Tracks which files have been mounted at least once (avoids re-rendering on every toggle)
   const [mountedMdFiles, setMountedMdFiles] = useState<Set<string>>(new Set(['readme.md']));
@@ -129,6 +130,53 @@ const RepositoryPage: React.FC = () => {
       );
     } catch (err) {
       console.error('Download failed:', err);
+    }
+  };
+
+  const handleDeleteCommit = async (commit: typeof commits[0]) => {
+    if (!repoInfo || !isAdmin) return;
+    if (
+      !window.confirm(
+        `Delete commit ${commit.commit_hash.slice(0, 7)} ("${commit.message}")? This will permanently remove the commit and its archive.`,
+      )
+    ) {
+      return;
+    }
+
+    setDeletingCommitId(commit.id);
+    try {
+      // 1. Remove archive from repo-storage (best-effort)
+      const storagePath = `${repoInfo.id}/${commit.commit_hash}/source.zip`;
+      const { error: storageErr } = await supabase.storage
+        .from('repo-storage')
+        .remove([storagePath]);
+      if (storageErr) {
+        console.warn('Storage delete warning:', storageErr.message);
+      }
+
+      // 2. Delete commit row from DB
+      const { error: dbErr } = await supabase
+        .from('commits')
+        .delete()
+        .eq('id', commit.id);
+      if (dbErr) throw dbErr;
+
+      // 3. Update local state & switch active commit if needed
+      const remaining = commits.filter((c) => c.id !== commit.id);
+      setCommits(remaining);
+
+      if (activeCommit?.id === commit.id) {
+        if (remaining.length > 0) {
+          await loadFiles(repoInfo.id, remaining[0]);
+        } else {
+          clearActiveCommit();
+        }
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete commit.';
+      window.alert(msg);
+    } finally {
+      setDeletingCommitId(null);
     }
   };
 
@@ -580,6 +628,23 @@ const RepositoryPage: React.FC = () => {
                             <Button variant="outline" size="sm" className="h-7.5 px-3 text-xs gap-1.5" onClick={() => handleDownloadCommit(commit)}>
                               <Download className="h-3.5 w-3.5" /> Download
                             </Button>
+                            {isAdmin && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                disabled={deletingCommitId === commit.id}
+                                onClick={() => void handleDeleteCommit(commit)}
+                                title="Delete commit"
+                                className="h-7.5 px-2.5 text-xs gap-1.5 border-red-500/30 text-red-500 hover:bg-red-500/10 hover:text-red-400"
+                              >
+                                {deletingCommitId === commit.id ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                )}
+                                <span className="hidden sm:inline">Delete</span>
+                              </Button>
+                            )}
                           </div>
                         </div>
                       ))}

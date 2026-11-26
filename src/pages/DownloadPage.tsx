@@ -216,13 +216,13 @@ const DownloadPage: React.FC = () => {
                   }).then(undefined, console.error);
                 }
               }}
-              className="inline-flex items-center gap-3 rounded-2xl bg-gradient-to-r from-blue-600 to-blue-700 px-12 py-5 text-lg font-bold text-white shadow-[0_8px_32px_rgba(37,99,235,0.4)] no-underline transition-all duration-200 hover:-translate-y-1 hover:shadow-[0_16px_48px_rgba(37,99,235,0.55)] active:translate-y-0"
+              className="inline-flex items-center gap-3 rounded-2xl bg-gradient-to-r from-blue-600 to-blue-700 px-12 py-5 text-ms font-bold text-white shadow-[0_8px_32px_rgba(37,99,235,0.4)] no-underline transition-all duration-200 hover:-translate-y-1 hover:shadow-[0_16px_48px_rgba(37,99,235,0.55)] active:translate-y-0"
             >
               <Download className="h-5 w-5 animate-bounce-down" />
               Download Now
               <span className="text-sm font-normal opacity-80">· {formatSize(release.size)}</span>
             </a>
-            <p className="mt-3 flex items-center justify-center gap-1.5 text-xs text-muted-foreground">
+            <p className="mt-6 flex items-center justify-center gap-1.5 text-[10px] text-muted-foreground">
               <ShieldCheck className="h-3.5 w-3.5" />
               File served directly from Supabase Storage — no login required
             </p>

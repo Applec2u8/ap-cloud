@@ -5,6 +5,19 @@ const supabaseKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string;
 
 export const supabase = createClient(supabaseUrl, supabaseKey);
 
+export type RepoType = 'project' | 'sync';
+
+export interface Repository {
+  id: string;
+  name: string;
+  description: string | null;
+  visibility: 'public' | 'private';
+  default_branch: string;
+  repo_type: RepoType;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface Release {
   id: string;
   app_name: string;

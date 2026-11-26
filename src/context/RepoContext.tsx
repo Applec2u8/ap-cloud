@@ -36,6 +36,7 @@ interface RepoContextValue {
   loadCommits: (repoId: string) => Promise<Commit[]>;
   loadFiles: (repoId: string, commit: Commit) => Promise<void>;
   selectCommit: (commit: Commit) => void;
+  clearActiveCommit: () => void;
   setRepoInfo: React.Dispatch<React.SetStateAction<RepoInfo | null>>;
   setCommits: React.Dispatch<React.SetStateAction<Commit[]>>;
 }
@@ -128,11 +129,16 @@ export const RepoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setActiveCommit(commit);
   }, []);
 
+  const clearActiveCommit = useCallback(() => {
+    setActiveCommit(null);
+    setFiles([]);
+  }, []);
+
   return (
     <RepoContext.Provider value={{
       repoInfo, commits, activeCommit, files,
       loadingRepo, loadingFiles, repoError, filesError,
-      loadRepo, loadCommits, loadFiles, selectCommit, setRepoInfo, setCommits,
+      loadRepo, loadCommits, loadFiles, selectCommit, clearActiveCommit, setRepoInfo, setCommits,
     }}>
       {children}
     </RepoContext.Provider>

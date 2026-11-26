@@ -4,7 +4,18 @@ import { supabase } from '../supabaseClient';
 import type { Release } from '../supabaseClient';
 import ThemeSwitcher from '../components/ThemeSwitcher';
 import { parseUA } from '../lib/uaParser';
-import { Search, Cloud, LayoutGrid, Info, ArrowUpRight, Package, Users2, Globe, MessageCircle, Share2, Download, Check, Star } from 'lucide-react';
+import { Search, Cloud, LayoutGrid, Info, ArrowUpRight, Package, Users2, Globe, MessageCircle, Share2, Download, Check, Star, FolderGit2 } from 'lucide-react';
+
+type ReleaseWithRepo = Release & {
+  repositories?: { id: string; name: string } | null;
+};
+
+interface RepoGroup {
+  key: string;
+  repoName: string;
+  hasLinkedRepo: boolean;
+  releases: ReleaseWithRepo[];
+}
 
 const formatSize = (bytes: number) => {
   if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(2)} GB`;
@@ -32,7 +43,7 @@ const getFileIcon = (filename: string) => {
 };
 
 const PublicPage: React.FC = () => {
-  const [releases, setReleases] = useState<Release[]>([]);
+  const [releases, setReleases] = useState<ReleaseWithRepo[]>([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -79,11 +90,11 @@ const PublicPage: React.FC = () => {
     document.title = 'Public releases — AP-Cloud';
     supabase
       .from('releases')
-      .select('*')
+      .select('*, repositories(id, name)')
       .eq('is_public', true)
       .order('created_at', { ascending: false })
       .then(({ data }) => {
-        if (data) setReleases(data as Release[]);
+        if (data) setReleases(data as ReleaseWithRepo[]);
         setLoading(false);
       });
   }, []);
@@ -100,10 +111,34 @@ const PublicPage: React.FC = () => {
   const filteredReleases = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
     if (!normalizedQuery) return releases;
-    return releases.filter((release) =>
-      `${release.app_name} ${release.version} ${release.filename}`.toLowerCase().includes(normalizedQuery)
-    );
+    return releases.filter((release) => {
+      const repoName = release.repositories?.name ?? '';
+      return `${release.app_name} ${release.version} ${release.filename} ${repoName}`
+        .toLowerCase()
+        .includes(normalizedQuery);
+    });
   }, [query, releases]);
+
+  const groupedReleases = useMemo<RepoGroup[]>(() => {
+    const groupsMap = new Map<string, RepoGroup>();
+    for (const release of filteredReleases) {
+      const linkedName = release.repositories?.name;
+      const key = release.repository_id
+        ? `repo:${release.repository_id}`
+        : `app:${release.app_name.toLowerCase()}`;
+
+      if (!groupsMap.has(key)) {
+        groupsMap.set(key, {
+          key,
+          repoName: linkedName || release.app_name,
+          hasLinkedRepo: Boolean(linkedName),
+          releases: [],
+        });
+      }
+      groupsMap.get(key)!.releases.push(release);
+    }
+    return Array.from(groupsMap.values());
+  }, [filteredReleases]);
 
   return (
     <div className="flex min-h-screen flex-col bg-background text-foreground">
@@ -205,172 +240,218 @@ const PublicPage: React.FC = () => {
             <span className="text-right">Actions</span>
           </div>
 
-          {/* Rows */}
+          {/* Rows grouped by Repository */}
           {loading ? (
             <div className="flex flex-col items-center gap-3 py-24 text-muted-foreground">
               <span className="spinner" style={{ width: 32, height: 32 }} />
               <span className="text-sm">Loading releases…</span>
             </div>
-          ) : filteredReleases.length === 0 ? (
+          ) : groupedReleases.length === 0 ? (
             <div className="flex flex-col items-center gap-2 py-20 text-center">
               <Package className="h-10 w-10 text-muted-foreground/40" />
               <p className="font-semibold text-foreground">No public releases found</p>
               <p className="text-sm text-muted-foreground">Try a different search or check back later.</p>
             </div>
           ) : (
-            <div className="flex flex-col gap-3 sm:gap-0">
-              {filteredReleases.map((release) => {
-                const shareUrl = `${window.location.origin}/download/${release.version}`;
-                const downloadUrl = release.public_url || `${window.location.origin}/download/${release.version}`;
-
-                return (
-                  <div key={release.id}>
-
-                    {/* ────────────────────────────────────────
-                        MOBILE card (< sm)
-                    ──────────────────────────────────────── */}
-                    <div className="sm:hidden rounded-xl border border-border bg-card mx-0 p-4 transition hover:border-blue-300/60 hover:bg-accent/30">
-                      {/* Card header: clickable area → navigate to detail page */}
-                      <Link
-                        to={`/download/${release.version}`}
-                        className="flex items-center gap-3 mb-3 no-underline"
-                        onClick={() => trackReleaseView(release)}
-                      >
-                        <span className="grid h-11 w-11 flex-shrink-0 place-items-center rounded-xl bg-blue-50 text-2xl border border-blue-100/60 dark:bg-blue-950/40 dark:border-blue-900/30">
-                          {getFileIcon(release.filename)}
+            <div className="mt-4 flex flex-col gap-6">
+              {groupedReleases.map((group) => (
+                <section
+                  key={group.key}
+                  aria-label={`Repository ${group.repoName}`}
+                  className="rounded-2xl border border-border/70 bg-card/60 shadow-sm overflow-hidden dark:border-white/10"
+                >
+                  {/* ── Repository Group Header ── */}
+                  <div className="flex items-center justify-between gap-3 border-b border-border/60 bg-muted/40 px-4 py-3 dark:border-white/10 dark:bg-white/[0.03]">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-blue-500/10 text-blue-500 border border-blue-500/20">
+                        <FolderGit2 className="h-4 w-4" />
+                      </span>
+                      {group.hasLinkedRepo ? (
+                        <Link
+                          to={`/repo/ap-cloud/${group.repoName}`}
+                          className="truncate text-sm font-bold text-foreground hover:text-blue-500 transition-colors no-underline"
+                        >
+                          {group.repoName}
+                        </Link>
+                      ) : (
+                        <span className="truncate text-sm font-bold text-foreground">
+                          {group.repoName}
                         </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-bold text-foreground text-base leading-tight truncate">
-                              {release.app_name}
-                            </span>
-                            {release.is_latest && (
-                              <span className="inline-flex flex-shrink-0 items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
-                                <Star className="h-3 w-3 fill-amber-500 text-amber-500" />
-                                Latest
-                              </span>
-                            )}
-                          </div>
-                          <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
-                            {release.filename}
-                          </p>
-                        </div>
-                        <ArrowUpRight className="h-4 w-4 flex-shrink-0 text-blue-500/60" />
-                      </Link>
-
-                      {/* Labeled info rows */}
-                      <Link to={`/download/${release.version}`}>
-                        <div className="mb-4 grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 rounded-lg border border-border/60 bg-muted/40 px-3 py-3 text-sm">
-                          <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wide self-center">Version</span>
-                          <span className="font-bold text-blue-600 dark:text-blue-400">v{release.version}</span>
-
-                          <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wide self-center">Size</span>
-                          <span className="text-foreground">{formatSize(release.size)}</span>
-
-                          <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wide self-center">Date</span>
-                          <span className="text-foreground">{formatDate(release.created_at)}</span>
-                        </div>
-                      </Link>
-
-                      {/* Action buttons */}
-                      <div className="flex items-center gap-2">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            copyToClipboard(shareUrl, `share-${release.id}`);
-                          }}
-                          className="flex flex-1 items-center justify-center gap-2 rounded-lg border border-border bg-background py-2 text-sm text-muted-foreground transition hover:bg-muted hover:text-foreground"
-                          title="Copy Share URL"
-                        >
-                          {copiedId === `share-${release.id}` ? (
-                            <><Check className="h-4 w-4 text-emerald-500" /><span className="text-emerald-600 font-medium">Copied!</span></>
-                          ) : (
-                            <><Share2 className="h-4 w-4" /><span>Share</span></>
-                          )}
-                        </button>
-                        <a
-                          href={downloadUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            trackDownload(release);
-                          }}
-                          className="flex flex-[2] items-center justify-center gap-2 rounded-lg bg-blue-600 py-2 text-sm font-semibold text-white transition hover:bg-blue-700"
-                          title="Download File"
-                        >
-                          <Download className="h-4 w-4" />
-                          Download
-                        </a>
-                      </div>
+                      )}
                     </div>
-
-                    {/* ────────────────────────────────────────
-                        DESKTOP table row (sm+)
-                    ──────────────────────────────────────── */}
-                    <Link
-                      to={`/download/${release.version}`}
-                      className="hidden sm:grid grid-cols-[2fr_1fr_1fr_1fr_auto] items-center gap-x-4 border-b border-border px-4 py-3 text-sm text-muted-foreground no-underline transition hover:bg-accent cursor-pointer"
-                      onClick={() => trackReleaseView(release)}
-                    >
-                      {/* App name + filename */}
-                      <div className="flex min-w-0 items-center gap-3">
-                        <span className="grid h-10 w-10 flex-shrink-0 place-items-center rounded-lg bg-blue-50 text-xl border border-blue-100/50 dark:bg-blue-950/40 dark:border-blue-900/30">
-                          {getFileIcon(release.filename)}
-                        </span>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="truncate font-semibold text-foreground">{release.app_name}</span>
-                            {release.is_latest && (
-                              <span className="inline-flex flex-shrink-0 items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
-                                <Star className="h-3 w-3 fill-amber-500 text-amber-500" />
-                                Latest
-                              </span>
-                            )}
-                          </div>
-                          <p className="truncate font-mono text-[11px] text-muted-foreground">{release.filename}</p>
-                        </div>
-                      </div>
-
-                      <span className="font-semibold text-blue-600 dark:text-blue-400">v{release.version}</span>
-                      <span>{formatSize(release.size)}</span>
-                      <span className="text-xs">{formatDate(release.created_at)}</span>
-
-                      <div className="flex items-center gap-2" onClick={(e) => e.preventDefault()}>
-                        <button
-                          onClick={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            copyToClipboard(shareUrl, `share-${release.id}`);
-                          }}
-                          className="flex h-8 w-8 items-center justify-center rounded-md border border-border bg-background text-muted-foreground transition hover:bg-muted hover:text-foreground"
-                          title="Copy Share URL"
-                        >
-                          {copiedId === `share-${release.id}` ? (
-                            <Check className="h-4 w-4 text-emerald-500" />
-                          ) : (
-                            <Share2 className="h-4 w-4" />
-                          )}
-                        </button>
-                        <a
-                          href={downloadUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            trackDownload(release);
-                          }}
-                          className="flex h-8 w-8 items-center justify-center rounded-md bg-blue-600 text-white transition hover:bg-blue-700"
-                          title="Download File"
-                        >
-                          <Download className="h-4 w-4" />
-                        </a>
-                      </div>
-                    </Link>
-
+                    <span className="shrink-0 rounded-full border border-border/60 bg-background/70 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground dark:border-white/10 dark:bg-black/20">
+                      {group.releases.length} {group.releases.length === 1 ? 'release' : 'releases'}
+                    </span>
                   </div>
-                );
-              })}
+
+                  {/* ── Releases inside this Repository ── */}
+                  <div className="flex flex-col divide-y divide-border/50 dark:divide-white/10">
+                    {group.releases.map((release) => {
+                      const shareUrl = `${window.location.origin}/download/${release.version}`;
+                      const downloadUrl = release.public_url || `${window.location.origin}/download/${release.version}`;
+                      const repoLabel = release.repositories?.name || group.repoName;
+
+                      return (
+                        <div key={release.id}>
+
+                          {/* ────────────────────────────────────────
+                              MOBILE card (< sm)
+                          ──────────────────────────────────────── */}
+                          <div className="sm:hidden p-4 transition hover:bg-accent/30">
+                            {/* Card header: clickable area → navigate to detail page */}
+                            <Link
+                              to={`/download/${release.version}`}
+                              className="flex items-center gap-3 mb-3 no-underline"
+                              onClick={() => trackReleaseView(release)}
+                            >
+                              <span className="grid h-11 w-11 flex-shrink-0 place-items-center rounded-xl bg-blue-50 text-2xl border border-blue-100/60 dark:bg-blue-950/40 dark:border-blue-900/30">
+                                {getFileIcon(release.filename)}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-bold text-foreground text-base leading-tight truncate">
+                                    {release.app_name}
+                                  </span>
+                                  {release.is_latest && (
+                                    <span className="inline-flex flex-shrink-0 items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
+                                      <Star className="h-3 w-3 fill-amber-500 text-amber-500" />
+                                      Latest
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
+                                  {release.filename}
+                                </p>
+                                <p className="mt-1 flex items-center gap-1 text-[11px] text-muted-foreground/80">
+                                  <FolderGit2 className="h-3 w-3 text-blue-500/80 shrink-0" />
+                                  <span className="truncate">Repo: <strong className="font-medium text-foreground/80">{repoLabel}</strong></span>
+                                </p>
+                              </div>
+                              <ArrowUpRight className="h-4 w-4 flex-shrink-0 text-blue-500/60" />
+                            </Link>
+
+                            {/* Labeled info rows */}
+                            <Link to={`/download/${release.version}`}>
+                              <div className="mb-4 grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 rounded-lg border border-border/60 bg-muted/40 px-3 py-3 text-sm">
+                                <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wide self-center">Version</span>
+                                <span className="font-bold text-blue-600 dark:text-blue-400">v{release.version}</span>
+
+                                <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wide self-center">Size</span>
+                                <span className="text-foreground">{formatSize(release.size)}</span>
+
+                                <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wide self-center">Date</span>
+                                <span className="text-foreground">{formatDate(release.created_at)}</span>
+                              </div>
+                            </Link>
+
+                            {/* Action buttons */}
+                            <div className="flex items-center gap-2">
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  copyToClipboard(shareUrl, `share-${release.id}`);
+                                }}
+                                className="flex flex-1 items-center justify-center gap-2 rounded-lg border border-border bg-background py-2 text-sm text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                                title="Copy Share URL"
+                              >
+                                {copiedId === `share-${release.id}` ? (
+                                  <><Check className="h-4 w-4 text-emerald-500" /><span className="text-emerald-600 font-medium">Copied!</span></>
+                                ) : (
+                                  <><Share2 className="h-4 w-4" /><span>Share</span></>
+                                )}
+                              </button>
+                              <a
+                                href={downloadUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  trackDownload(release);
+                                }}
+                                className="flex flex-[2] items-center justify-center gap-2 rounded-lg bg-blue-600 py-2 text-sm font-semibold text-white transition hover:bg-blue-700"
+                                title="Download File"
+                              >
+                                <Download className="h-4 w-4" />
+                                Download
+                              </a>
+                            </div>
+                          </div>
+
+                          {/* ────────────────────────────────────────
+                              DESKTOP table row (sm+)
+                          ──────────────────────────────────────── */}
+                          <Link
+                            to={`/download/${release.version}`}
+                            className="hidden sm:grid grid-cols-[2fr_1fr_1fr_1fr_auto] items-center gap-x-4 px-4 py-3.5 text-sm text-muted-foreground no-underline transition hover:bg-accent/50 cursor-pointer"
+                            onClick={() => trackReleaseView(release)}
+                          >
+                            {/* App name + filename + repo label */}
+                            <div className="flex min-w-0 items-center gap-3">
+                              <span className="grid h-10 w-10 flex-shrink-0 place-items-center rounded-lg bg-blue-50 text-xl border border-blue-100/50 dark:bg-blue-950/40 dark:border-blue-900/30">
+                                {getFileIcon(release.filename)}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <span className="truncate font-semibold text-foreground">{release.app_name}</span>
+                                  {release.is_latest && (
+                                    <span className="inline-flex flex-shrink-0 items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
+                                      <Star className="h-3 w-3 fill-amber-500 text-amber-500" />
+                                      Latest
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="truncate font-mono text-[11px] text-muted-foreground">{release.filename}</p>
+                                <p className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground/80">
+                                  <FolderGit2 className="h-3 w-3 text-blue-500/80 shrink-0" />
+                                  <span className="truncate">
+                                    Repository: <span className="font-medium text-foreground/80">{repoLabel}</span>
+                                  </span>
+                                </p>
+                              </div>
+                            </div>
+
+                            <span className="font-semibold text-blue-600 dark:text-blue-400">v{release.version}</span>
+                            <span>{formatSize(release.size)}</span>
+                            <span className="text-xs">{formatDate(release.created_at)}</span>
+
+                            <div className="flex items-center gap-2" onClick={(e) => e.preventDefault()}>
+                              <button
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  copyToClipboard(shareUrl, `share-${release.id}`);
+                                }}
+                                className="flex h-8 w-8 items-center justify-center rounded-md border border-border bg-background text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                                title="Copy Share URL"
+                              >
+                                {copiedId === `share-${release.id}` ? (
+                                  <Check className="h-4 w-4 text-emerald-500" />
+                                ) : (
+                                  <Share2 className="h-4 w-4" />
+                                )}
+                              </button>
+                              <a
+                                href={downloadUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  trackDownload(release);
+                                }}
+                                className="flex h-8 w-8 items-center justify-center rounded-md bg-blue-600 text-white transition hover:bg-blue-700"
+                                title="Download File"
+                              >
+                                <Download className="h-4 w-4" />
+                              </a>
+                            </div>
+                          </Link>
+
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              ))}
             </div>
           )}
 
