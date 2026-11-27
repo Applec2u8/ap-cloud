@@ -3,30 +3,13 @@ import {
   Upload, X, CheckCircle, Loader2, FolderArchive, FileText, HelpCircle, GitCommit, MessageSquare, Copy, Check
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import ignore from 'ignore';
-import { zip } from 'fflate';
-import { supabase } from '../supabaseClient';
 import { Progress } from '@/components/ui/progress';
+import { useUpload } from '../context/UploadContext';
 
 interface ManualUploadProps {
   owner: string;
   repoName: string;
   onUploadSuccess?: () => void;
-}
-
-interface CommitResult {
-  commitHash: string;
-  message: string;
-  fileCount: number;
-}
-
-const DEFAULT_IGNORES = ['node_modules', 'dist', '.git', '.next', '*.lock', 'package-lock.json'];
-
-// Generates a short git-like hash
-function generateCommitHash(): string {
-  const arr = new Uint8Array(20);
-  crypto.getRandomValues(arr);
-  return Array.from(arr).map(b => b.toString(16).padStart(2, '0')).join('').substring(0, 7);
 }
 
 // ── ap-cloud.json Help Modal ──────────────────────────────────────────────────
@@ -188,179 +171,40 @@ const CommitMessageModal: React.FC<{
 };
 
 // ── Main ManualUpload Component ───────────────────────────────────────────────
-const ManualUpload: React.FC<ManualUploadProps> = ({ repoName, onUploadSuccess }) => {
+const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSuccess }) => {
+  const { task, isActive, startFolderUpload, cancelUpload, dismissTask } = useUpload();
   const [isDragging, setIsDragging] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [progress, setProgress] = useState(0);
-  const [status, setStatus] = useState<string>('');
-  const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<CommitResult | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
   const [showHelp, setShowHelp] = useState(false);
   const [pendingFiles, setPendingFiles] = useState<{ path: string; file: File }[] | null>(null);
   const [showCommitModal, setShowCommitModal] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const abortControllerRef = useRef<AbortController | null>(null);
+  const notifiedTaskRef = useRef<string | null>(null);
 
-  // Auto-cleanup if user closes tab while uploading
+  const isThisRepoTask = task?.repoName === repoName;
+  const uploading = isThisRepoTask && isActive;
+  const progress = isThisRepoTask ? task.progress : 0;
+  const status = isThisRepoTask ? task.statusText : '';
+  const error = localError ?? (isThisRepoTask && (task.status === 'error' || task.status === 'cancelled') ? task.error : null);
+  const success =
+    isThisRepoTask && task.status === 'completed'
+      ? { commitHash: task.commitHash, message: task.commitMessage, fileCount: task.fileCount }
+      : null;
+
   useEffect(() => {
-    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (uploading) {
-        e.preventDefault();
-        e.returnValue = ''; // Standard way to show "Leave Site?" prompt
-      }
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [uploading]);
-
-  const cleanupOrphanedChunks = async (repoId: string, commitHash: string, chunksUploaded: number) => {
-    try {
-      const filesToRemove = [];
-      for (let i = 0; i < chunksUploaded; i++) {
-        filesToRemove.push(`${repoId}/${commitHash}/chunks/part-${i}`);
-      }
-      if (filesToRemove.length > 0) {
-        await supabase.storage.from('repo-storage').remove(filesToRemove);
-      }
-    } catch (err) {
-      console.error('Failed to cleanup chunks:', err);
+    if (isThisRepoTask && task?.status === 'completed' && notifiedTaskRef.current !== task.id) {
+      notifiedTaskRef.current = task.id;
+      onUploadSuccess?.();
     }
-  };
-
-  const cancelUpload = () => {
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-  };
+  }, [isThisRepoTask, task, onUploadSuccess]);
 
   const startUpload = async (files: { path: string; file: File }[], commitMessage: string) => {
-    let currentRepoId = '';
-    let currentCommitHash = '';
-    let chunksUploaded = 0;
-
+    setLocalError(null);
     try {
-      const abortController = new AbortController();
-      abortControllerRef.current = abortController;
-
-      setUploading(true);
-      setError(null);
-      setProgress(0);
-      setStatus('Analyzing files...');
-
-      // 1. Find & parse ap-cloud.json
-      const configEntry = files.find(f => f.path === 'ap-cloud.json');
-      let customIgnores: string[] = [];
-      if (configEntry) {
-        try {
-          const config = JSON.parse(await configEntry.file.text());
-          if (Array.isArray(config.ignore)) customIgnores = config.ignore;
-        } catch {
-          console.warn('Failed to parse ap-cloud.json');
-        }
-      }
-
-      // 2. Filter ignored files
-      const ig = ignore().add(DEFAULT_IGNORES).add(customIgnores);
-      const validFiles = files.filter(f => {
-        try { return !ig.ignores(f.path); } catch { return true; }
-      });
-
-      if (validFiles.length === 0) throw new Error('No valid files after applying ignore rules.');
-
-      setStatus(`Zipping ${validFiles.length} files...`);
-
-      // 3. Zip in parallel then collect
-      const zipInput: Record<string, Uint8Array> = {};
-      await Promise.all(
-        validFiles.map(async (f) => {
-          const buf = await f.file.arrayBuffer();
-          zipInput[f.path] = new Uint8Array(buf);
-        })
-      );
-
-      const zipData = await new Promise<Uint8Array>((resolve, reject) => {
-        zip(zipInput, (err, data) => err ? reject(err) : resolve(data));
-      });
-
-      // 4. Fetch repo ID
-      const { data: repoData, error: repoErr } = await supabase
-        .from('repositories').select('id').eq('name', repoName).single();
-      if (repoErr || !repoData) throw new Error('Failed to find repository. Make sure it exists in the database.');
-      const realRepoId = repoData.id;
-      currentRepoId = realRepoId;
-
-      // 5. Generate commit hash
-      const commitHash = generateCommitHash();
-      currentCommitHash = commitHash;
-
-      // Check abort
-      if (abortControllerRef.current?.signal.aborted) throw new Error('Upload cancelled by user');
-
-      // 6. Chunked upload
-      const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB
-      const totalChunks = Math.ceil(zipData.length / CHUNK_SIZE);
-
-      for (let i = 0; i < totalChunks; i++) {
-        if (abortControllerRef.current?.signal.aborted) throw new Error('Upload cancelled by user');
-
-        setStatus(`Uploading chunk ${i + 1} / ${totalChunks}...`);
-        const chunk = zipData.slice(i * CHUNK_SIZE, Math.min((i + 1) * CHUNK_SIZE, zipData.length));
-        const chunkPath = `${realRepoId}/${commitHash}/chunks/part-${i}`;
-
-        // Convert to Blob to use standard fetch with AbortSignal if supported, or rely on loop-check
-        // (Supabase JS doesn't strictly support aborting mid-chunk natively without custom fetch, 
-        // but checking the signal before and after helps).
-        const { error: uploadErr } = await supabase.storage
-          .from('repo-storage')
-          .upload(chunkPath, chunk, { contentType: 'application/octet-stream', upsert: true });
-
-        if (uploadErr) throw uploadErr;
-
-        chunksUploaded++;
-        setProgress(Math.round(((i + 1) / totalChunks) * 85));
-      }
-
-      if (abortControllerRef.current?.signal.aborted) throw new Error('Upload cancelled by user');
-
-      setStatus('Merging chunks on server...');
-
-      // 7. Merge via Edge Function
-      const { error: mergeErr } = await supabase.functions.invoke('merge-chunks', {
-        body: { repoId: realRepoId, commitHash, totalChunks },
-      });
-      if (mergeErr) throw mergeErr;
-
-      setProgress(95);
-      setStatus('Recording commit...');
-
-      // 8. Record commit in DB
-      const { error: commitErr } = await supabase.from('commits').insert({
-        repo_id: realRepoId,
-        commit_hash: commitHash,
-        message: commitMessage,
-      });
-      if (commitErr) throw commitErr;
-
-      setProgress(100);
-      setSuccess({ commitHash, message: commitMessage, fileCount: validFiles.length });
-      onUploadSuccess?.();
-    } catch (err: any) {
-      console.error(err);
-
-      const isCancelled = err.message === 'Upload cancelled by user' || err.name === 'AbortError';
-      if (isCancelled) {
-        setError('Upload cancelled.');
-        setStatus('Cleaning up...');
-        if (currentRepoId && currentCommitHash) {
-          await cleanupOrphanedChunks(currentRepoId, currentCommitHash, chunksUploaded);
-        }
-      } else {
-        setError(err.message || 'An error occurred during upload.');
-      }
-    } finally {
-      abortControllerRef.current = null;
-      setUploading(false);
+      await startFolderUpload({ owner, repoName, files, commitMessage });
+    } catch (err: unknown) {
+      setLocalError(err instanceof Error ? err.message : 'Failed to start upload.');
     }
   };
 
@@ -401,22 +245,21 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ repoName, onUploadSuccess }
   const onDrop = useCallback(async (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
-    if (uploading) return;
-    setError(null);
-    setStatus('Reading files...');
+    if (uploading || isActive) return;
+    setLocalError(null);
     try {
       const files = await collectFiles(e.dataTransfer.items);
       if (files.length === 0) throw new Error('No files found in the dropped folder.');
       setPendingFiles(files);
       setShowCommitModal(true);
     } catch (err: any) {
-      setError(err.message || 'Failed to read dropped files.');
+      setLocalError(err.message || 'Failed to read dropped files.');
     }
-  }, [uploading]);
+  }, [uploading, isActive]);
 
   const handleFileInput = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
-    setError(null);
+    setLocalError(null);
     const files = Array.from(e.target.files).map(f => {
       const parts = f.webkitRelativePath.split('/');
       return { path: parts.length > 1 ? parts.slice(1).join('/') : f.name, file: f };
@@ -434,7 +277,6 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ repoName, onUploadSuccess }
   const handleCommitCancel = () => {
     setShowCommitModal(false);
     setPendingFiles(null);
-    setStatus('');
   };
 
   return (
@@ -472,7 +314,7 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ repoName, onUploadSuccess }
               </div>
               <p className="text-sm text-muted-foreground mb-1">"{success.message}"</p>
               <p className="text-xs text-muted-foreground mb-4">{success.fileCount} files uploaded</p>
-              <Button variant="outline" onClick={() => { setSuccess(null); setProgress(0); }}>
+              <Button variant="outline" onClick={() => { dismissTask(); setLocalError(null); }}>
                 Upload Another Version
               </Button>
             </div>
@@ -484,8 +326,8 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ repoName, onUploadSuccess }
                 onDrop={onDrop}
                 className={`relative flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-10 text-center transition-all duration-200
                   ${isDragging ? 'border-blue-500 bg-blue-500/5 scale-[1.01]' : 'border-border/60 hover:border-muted-foreground/50 hover:bg-muted/20'}
-                  ${uploading ? 'pointer-events-none opacity-60' : 'cursor-pointer'}`}
-                onClick={() => !uploading && fileInputRef.current?.click()}
+                  ${uploading ? 'cursor-default' : 'cursor-pointer'}`}
+                onClick={() => !uploading && !isActive && fileInputRef.current?.click()}
               >
                 <input
                   type="file"

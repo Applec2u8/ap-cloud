@@ -14,11 +14,14 @@ import ReleasesPage from './pages/ReleasesPage';
 import LinksPage from './pages/LinksPage';
 import RepoDownloadPage from './pages/RepoDownloadPage';
 import { RepoProvider } from './context/RepoContext';
+import { UploadProvider } from './context/UploadContext';
+import BackgroundUploadWidget from './components/BackgroundUploadWidget';
 
 const App: React.FC = () => {
   return (
     <BrowserRouter>
-      <Routes>
+      <UploadProvider>
+        <Routes>
         {/* Public catalog */}
         <Route path="/" element={<PublicPage />} />
 
@@ -68,7 +71,9 @@ const App: React.FC = () => {
         {/* 404 */}
         <Route path="/404" element={<NotFoundPage />} />
         <Route path="*" element={<NotFoundPage />} />
-      </Routes>
+        </Routes>
+        <BackgroundUploadWidget />
+      </UploadProvider>
     </BrowserRouter>
   );
 };

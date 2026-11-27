@@ -73,25 +73,38 @@ const RepositoryPage: React.FC = () => {
         await loadFiles(repo.id, commitList[0]);
       }
 
-      // ── Track Repository View (throttled 30min, rich UA data) ──
+      // ── Track Repository View (throttled 30min via Edge Function to avoid 403) ──
       const trackKey = `ap_cloud_view_${repo.id}`;
       const lastTracked = localStorage.getItem(trackKey);
       const now = Date.now();
       if (!lastTracked || now - parseInt(lastTracked, 10) > 1800000) {
-        const ua = parseUA();
-        supabase.from('repository_views').insert({
-          repository_id: repo.id,
-          user_agent: navigator.userAgent,
-          device_type: ua.deviceType,
-          device_name: ua.deviceName,
-          browser: ua.browser,
-          os: ua.os,
-        }).then(() => {
-          localStorage.setItem(trackKey, now.toString());
-        }, console.error);
+        supabase.functions
+          .invoke('track-analytics', {
+            body: { action: 'view', repo_id: repo.id },
+          })
+          .then(({ error: trackErr }) => {
+            if (!trackErr) {
+              localStorage.setItem(trackKey, now.toString());
+            }
+          })
+          .catch(() => undefined);
       }
     })();
   }, [resolvedRepo]);
+
+  // Refresh commits & files when a background upload completes for this repo
+  useEffect(() => {
+    const onUploadCompleted = async (ev: Event) => {
+      const detail = (ev as CustomEvent<{ repoId: string; repoName: string }>).detail;
+      if (!repoInfo || detail?.repoId !== repoInfo.id) return;
+      const commitList = await loadCommits(repoInfo.id);
+      if (commitList.length > 0) {
+        await loadFiles(repoInfo.id, commitList[0]);
+      }
+    };
+    window.addEventListener('ap-cloud:upload-completed', onUploadCompleted);
+    return () => window.removeEventListener('ap-cloud:upload-completed', onUploadCompleted);
+  }, [repoInfo, loadCommits, loadFiles]);
 
   const handleCopyUrl = () => {
     navigator.clipboard.writeText(repoUrl);

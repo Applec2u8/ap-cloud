@@ -7,6 +7,13 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
 };
 
+function jsonResponse(body: Record<string, unknown>, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  });
+}
+
 serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
@@ -17,73 +24,151 @@ serve(async (req) => {
   if (errorResponse) return errorResponse;
 
   try {
-    const { repoId, commitHash, totalChunks } = await req.json();
+    const body = await req.json();
+    const repoId = typeof body?.repoId === 'string' ? body.repoId.trim() : '';
+    const commitHash = typeof body?.commitHash === 'string' ? body.commitHash.trim() : '';
+    const totalChunks = Number(body?.totalChunks);
+    const totalSize = typeof body?.totalSize === 'number' && body.totalSize > 0 ? body.totalSize : null;
 
-    if (!repoId || !commitHash || !totalChunks) {
-      return new Response(JSON.stringify({ error: 'Missing required parameters: repoId, commitHash, totalChunks' }), {
-        status: 400,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      });
+    if (!repoId || !commitHash || !Number.isInteger(totalChunks) || totalChunks <= 0) {
+      return jsonResponse(
+        { error: 'Missing or invalid parameters: repoId, commitHash, totalChunks' },
+        400,
+      );
     }
 
     const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? '';
     const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
 
     if (!supabaseUrl || !supabaseServiceKey) {
-      throw new Error('Supabase environment variables not configured');
+      return jsonResponse({ error: 'Supabase environment variables not configured' }, 500);
     }
 
-    const supabase = createClient(supabaseUrl, supabaseServiceKey);
     const BUCKET = 'repo-storage';
-
-    // Download and concatenate all chunks
-    const chunks: Uint8Array[] = [];
-    let totalLength = 0;
-
-    for (let i = 0; i < totalChunks; i++) {
-      const chunkPath = `${repoId}/${commitHash}/chunks/part-${i}`;
-      const { data, error } = await supabase.storage.from(BUCKET).download(chunkPath);
-
-      if (error || !data) {
-        throw new Error(`Failed to download chunk ${i}: ${error?.message ?? 'No data'}`);
-      }
-
-      const bytes = new Uint8Array(await data.arrayBuffer());
-      chunks.push(bytes);
-      totalLength += bytes.length;
-    }
-
-    // Merge chunks into single buffer
-    const merged = new Uint8Array(totalLength);
-    let offset = 0;
-    for (const chunk of chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.length;
-    }
-
-    // Upload final source.zip
     const finalPath = `${repoId}/${commitHash}/source.zip`;
-    const { error: uploadError } = await supabase.storage
-      .from(BUCKET)
-      .upload(finalPath, merged, { contentType: 'application/zip', upsert: true });
 
-    if (uploadError) {
-      throw new Error(`Failed to upload merged zip: ${uploadError.message}`);
+    // Stream each chunk sequentially into a single ReadableStream so peak RAM
+    // stays ~5 MB regardless of total archive size (avoids OOM 500 on 100MB+ files).
+    let contentLength = totalSize;
+
+    // If totalSize wasn't provided by a legacy caller, sum chunk sizes via HEAD
+    if (!contentLength) {
+      let computed = 0;
+      for (let i = 0; i < totalChunks; i++) {
+        const chunkUrl = `${supabaseUrl}/storage/v1/object/${BUCKET}/${repoId}/${commitHash}/chunks/part-${i}`;
+        const headRes = await fetch(chunkUrl, {
+          method: 'HEAD',
+          headers: {
+            Authorization: `Bearer ${supabaseServiceKey}`,
+            apikey: supabaseServiceKey,
+          },
+        });
+        if (!headRes.ok) {
+          return jsonResponse(
+            { error: `Missing chunk ${i} (${headRes.status})` },
+            headRes.status === 404 ? 404 : 502,
+          );
+        }
+        const len = Number(headRes.headers.get('content-length') ?? '0');
+        if (!len) {
+          computed = 0;
+          break;
+        }
+        computed += len;
+      }
+      if (computed > 0) contentLength = computed;
     }
 
-    // Cleanup chunk files
-    const chunkPaths = Array.from({ length: totalChunks }, (_, i) => `${repoId}/${commitHash}/chunks/part-${i}`);
-    await supabase.storage.from(BUCKET).remove(chunkPaths);
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        try {
+          for (let i = 0; i < totalChunks; i++) {
+            const chunkUrl = `${supabaseUrl}/storage/v1/object/${BUCKET}/${repoId}/${commitHash}/chunks/part-${i}`;
+            const res = await fetch(chunkUrl, {
+              headers: {
+                Authorization: `Bearer ${supabaseServiceKey}`,
+                apikey: supabaseServiceKey,
+              },
+            });
 
-    return new Response(JSON.stringify({ success: true, path: finalPath, commitHash }), {
-      status: 200,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+            if (!res.ok || !res.body) {
+              const errText = await res.text().catch(() => '');
+              throw new Error(`Failed to fetch chunk ${i} (${res.status}): ${errText}`);
+            }
+
+            const reader = res.body.getReader();
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                controller.enqueue(value);
+              }
+            }
+          }
+          controller.close();
+        } catch (streamErr) {
+          controller.error(streamErr);
+        }
+      },
     });
-  } catch (error: any) {
+
+    const uploadHeaders: Record<string, string> = {
+      Authorization: `Bearer ${supabaseServiceKey}`,
+      apikey: supabaseServiceKey,
+      'Content-Type': 'application/zip',
+      'x-upsert': 'true',
+    };
+    if (contentLength) {
+      uploadHeaders['Content-Length'] = String(contentLength);
+    }
+
+    const uploadUrl = `${supabaseUrl}/storage/v1/object/${BUCKET}/${finalPath}`;
+    const uploadRes = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: uploadHeaders,
+      body: stream,
+      // @ts-expect-error Deno fetch supports duplex: 'half' for streaming request bodies
+      duplex: 'half',
+    });
+
+    if (!uploadRes.ok) {
+      const errBody = await uploadRes.text().catch(() => '');
+      let parsedMsg = errBody;
+      try {
+        const j = JSON.parse(errBody);
+        parsedMsg = j.message || j.error || errBody;
+      } catch {
+        // keep raw text
+      }
+      return jsonResponse(
+        {
+          error: `Storage upload failed (${uploadRes.status}): ${parsedMsg}`,
+          status: uploadRes.status,
+        },
+        uploadRes.status >= 400 && uploadRes.status < 600 ? uploadRes.status : 500,
+      );
+    }
+
+    // Cleanup chunk files in batches
+    const supabase = createClient(supabaseUrl, supabaseServiceKey);
+    const chunkPaths = Array.from(
+      { length: totalChunks },
+      (_, i) => `${repoId}/${commitHash}/chunks/part-${i}`,
+    );
+    for (let i = 0; i < chunkPaths.length; i += 50) {
+      const batch = chunkPaths.slice(i, i + 50);
+      await supabase.storage.from(BUCKET).remove(batch);
+    }
+
+    return jsonResponse({
+      success: true,
+      path: finalPath,
+      commitHash,
+      totalSize: contentLength,
+    });
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : String(error);
     console.error('merge-chunks error:', error);
-    return new Response(JSON.stringify({ error: error.message }), {
-      status: 500,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-    });
+    return jsonResponse({ error: msg }, 500);
   }
 });
