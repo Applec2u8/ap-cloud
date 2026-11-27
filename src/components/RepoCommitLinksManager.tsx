@@ -72,8 +72,9 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
   const [refreshingCommit, setRefreshingCommit] = useState(false);
   const [busyType, setBusyType] = useState<RepoCommitLinkType | null>(null);
   const [copiedType, setCopiedType] = useState<RepoCommitLinkType | null>(null);
-  const [copiedSnippet, setCopiedSnippet] = useState<'curl' | 'json' | null>(null);
+  const [copiedSnippet, setCopiedSnippet] = useState<'curl' | 'json' | 'restore' | null>(null);
   const [revealUploadUrl, setRevealUploadUrl] = useState(false);
+  const [showDownloadUsage, setShowDownloadUsage] = useState(false);
   const [showUsage, setShowUsage] = useState(false);
   const [alert, setAlert] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
 
@@ -210,7 +211,7 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
     setTimeout(() => setCopiedType(null), 2000);
   };
 
-  const handleCopySnippet = async (text: string, key: 'curl' | 'json') => {
+  const handleCopySnippet = async (text: string, key: 'curl' | 'json' | 'restore') => {
     await navigator.clipboard.writeText(text);
     setCopiedSnippet(key);
     setTimeout(() => setCopiedSnippet(null), 2000);
@@ -222,6 +223,7 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
   const downloadUrl = downloadLink
     ? `${supabaseUrl}/functions/v1/repo-commit-download?repo_id=${repoId}&token=${downloadLink.token}`
     : '';
+  const restoreUrl = downloadUrl ? `${downloadUrl}&action=restore` : '';
   const uploadUrl = uploadLink
     ? `${supabaseUrl}/functions/v1/repo-commit-upload?repo_id=${repoId}&token=${uploadLink.token}`
     : '';
@@ -414,6 +416,64 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
                 <span className="hidden sm:inline">Refresh</span>
               </button>
             </div>
+
+            {downloadLink && (
+              <div className="border-t border-border/40">
+                <button
+                  type="button"
+                  onClick={() => setShowDownloadUsage((v) => !v)}
+                  className="flex w-full items-center justify-between px-4 py-2 text-[11px] font-semibold text-muted-foreground hover:text-foreground hover:bg-muted/30 transition"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Terminal className="h-3.5 w-3.5" />
+                    Restore Mode &amp; Commit Query Examples (same URL)
+                  </span>
+                  <ChevronDown
+                    className={cn('h-3.5 w-3.5 transition-transform', showDownloadUsage && 'rotate-180')}
+                  />
+                </button>
+
+                {showDownloadUsage && (
+                  <div className="px-4 pb-4 pt-2 space-y-3 border-t border-border/30 bg-muted/10">
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                          List All Commits (Restore Mode JSON)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopySnippet(restoreUrl, 'restore')}
+                          className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground"
+                        >
+                          {copiedSnippet === 'restore' ? (
+                            <>
+                              <Check className="h-2.5 w-2.5 text-emerald-500" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-2.5 w-2.5" />
+                              Copy URL
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <pre className="rounded-md bg-[#0d1117] border border-white/10 p-2.5 text-[10px] font-mono text-emerald-400 overflow-x-auto">
+                        {restoreUrl}
+                      </pre>
+                      <p className="mt-1.5 text-[11px] text-muted-foreground leading-relaxed">
+                        Also accepts <code className="font-mono">&amp;restore=true</code>, header{' '}
+                        <code className="font-mono">x-action: restore</code>, or{' '}
+                        <code className="font-mono">POST</code> JSON{' '}
+                        <code className="font-mono">{`{"action":"restore"}`}</code>. Download any
+                        specific commit from the returned list using{' '}
+                        <code className="font-mono">&amp;commit=&lt;hash&gt;</code>.
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* ── Card 2: Direct Upload Commit Link ── */}

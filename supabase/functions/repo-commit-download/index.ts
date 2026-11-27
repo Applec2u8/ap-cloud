@@ -1,18 +1,23 @@
 // Supabase Edge Function: repo-commit-download
 // Deploy with: supabase functions deploy repo-commit-download
 //
-// Direct download endpoint for a repository's commit archive (source.zip).
-// Validates the repository-scoped download token, resolves the latest commit
-// (or a specific ?commit=<hash>), and strictly filters out any private
-// files/folders configured in `file_visibility` before streaming the ZIP.
+// Supports 2 modes on the SAME Base URL:
+//   1. Direct Download (default, GET):
+//      Streams the latest commit (or ?commit=<hash>) as a .zip while strictly
+//      filtering out any private files/folders configured in `file_visibility`.
+//   2. Restore Mode (GET or POST):
+//      Triggered via ?action=restore, ?restore=true, ?mode=restore,
+//      header `x-action: restore`, or POST JSON `{ "action": "restore" }`.
+//      Returns JSON listing all commits for this repository (newest first)
+//      along with ready-to-use `&commit=<hash>` download URLs.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.0';
 import { unzipSync, zipSync } from 'https://esm.sh/fflate@0.8.2';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, OPTIONS',
-  'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type, x-download-token',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type, x-download-token, x-action',
 };
 
 type VisibilityMap = Record<string, boolean>;
@@ -36,11 +41,15 @@ function getEffectiveVisibility(path: string, visibilityMap: VisibilityMap): boo
   return true;
 }
 
-function jsonError(message: string, status: number): Response {
-  return new Response(JSON.stringify({ error: message }), {
+function jsonResponse(body: Record<string, unknown>, status = 200): Response {
+  return new Response(JSON.stringify(body), {
     status,
     headers: { ...corsHeaders, 'Content-Type': 'application/json' },
   });
+}
+
+function jsonError(message: string, status: number): Response {
+  return jsonResponse({ error: message }, status);
 }
 
 Deno.serve(async (req: Request) => {
@@ -48,22 +57,59 @@ Deno.serve(async (req: Request) => {
     return new Response('ok', { headers: corsHeaders });
   }
 
-  if (req.method !== 'GET') {
+  if (req.method !== 'GET' && req.method !== 'POST') {
     return jsonError('Method Not Allowed', 405);
   }
 
   try {
     const url = new URL(req.url);
-    const repoId = (url.searchParams.get('repo_id') ?? url.searchParams.get('repo') ?? '').trim();
+    const contentType = (req.headers.get('content-type') ?? '').toLowerCase();
+
+    let bodyJson: Record<string, unknown> | null = null;
+    if (req.method === 'POST' && contentType.includes('application/json')) {
+      try {
+        bodyJson = (await req.json()) as Record<string, unknown>;
+      } catch {
+        return jsonError('Invalid JSON request body', 400);
+      }
+    }
+
+    const repoId = (
+      url.searchParams.get('repo_id') ??
+      url.searchParams.get('repo') ??
+      (typeof bodyJson?.repo_id === 'string' ? bodyJson.repo_id : '')
+    ).trim();
     const commitParam = (url.searchParams.get('commit') ?? '').trim();
 
-    // Accept token from query param, custom header, or Bearer header
+    // Detect restore mode from query params, header, or POST JSON body
+    const actionParam = (url.searchParams.get('action') ?? '').trim().toLowerCase();
+    const modeParam = (url.searchParams.get('mode') ?? '').trim().toLowerCase();
+    const restoreParam = (url.searchParams.get('restore') ?? '').trim().toLowerCase();
+    const headerAction = (req.headers.get('x-action') ?? '').trim().toLowerCase();
+    const bodyAction = typeof bodyJson?.action === 'string' ? bodyJson.action.trim().toLowerCase() : '';
+    const bodyRestore = bodyJson?.restore === true || bodyJson?.restore === 'true';
+
+    const isRestoreMode =
+      actionParam === 'restore' ||
+      modeParam === 'restore' ||
+      restoreParam === 'true' ||
+      restoreParam === '1' ||
+      headerAction === 'restore' ||
+      bodyAction === 'restore' ||
+      bodyRestore;
+
+    if (req.method === 'POST' && !isRestoreMode) {
+      return jsonError('POST is only supported for restore mode (send {"action": "restore"})', 405);
+    }
+
+    // Accept token from query param, custom header, Bearer header, or POST JSON body
     const authHeader = req.headers.get('authorization') ?? '';
     const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const token = (
       url.searchParams.get('token') ??
       req.headers.get('x-download-token') ??
-      (bearerToken.startsWith('apdl_') ? bearerToken : '')
+      (bearerToken.startsWith('apdl_') ? bearerToken : '') ??
+      (typeof bodyJson?.token === 'string' ? bodyJson.token : '')
     ).trim();
 
     if (!repoId) {
@@ -98,7 +144,7 @@ Deno.serve(async (req: Request) => {
     // 2. Verify repository exists
     const { data: repo, error: repoErr } = await supabase
       .from('repositories')
-      .select('id, name')
+      .select('id, name, visibility')
       .eq('id', repoId)
       .maybeSingle();
 
@@ -106,6 +152,48 @@ Deno.serve(async (req: Request) => {
       return jsonError('Repository not found', 404);
     }
 
+    // ── Mode 2: Restore (list all commits for this repository) ────────────────
+    if (isRestoreMode) {
+      const { data: commitRows, error: commitsErr } = await supabase
+        .from('commits')
+        .select('id, commit_hash, message, created_at')
+        .eq('repo_id', repoId)
+        .order('created_at', { ascending: false });
+
+      if (commitsErr) {
+        return jsonError(`Failed to load commits: ${commitsErr.message}`, 500);
+      }
+
+      // Update last_used_at (non-blocking)
+      supabase
+        .from('repo_commit_links')
+        .update({ last_used_at: new Date().toISOString() })
+        .eq('id', linkRow.id)
+        .then(() => undefined, (e) => console.error('last_used_at update err:', e));
+
+      const baseDownloadUrl = `${supabaseUrl}/functions/v1/repo-commit-download?repo_id=${repoId}&token=${encodeURIComponent(token)}`;
+      const list = (commitRows ?? []).map((c, idx) => ({
+        id: c.id,
+        commit_hash: c.commit_hash,
+        short_hash: c.commit_hash.slice(0, 7),
+        message: c.message,
+        created_at: c.created_at,
+        is_latest: idx === 0,
+        download_query: `&commit=${c.commit_hash}`,
+        download_url: `${baseDownloadUrl}&commit=${encodeURIComponent(c.commit_hash)}`,
+      }));
+
+      return jsonResponse({
+        mode: 'restore',
+        repository_id: repo.id,
+        repository_name: repo.name,
+        visibility: repo.visibility,
+        total_commits: list.length,
+        commits: list,
+      });
+    }
+
+    // ── Mode 1: Direct Download (existing default behavior) ───────────────────
     // 3. Resolve target commit (specific hash or latest)
     let commitRow: { commit_hash: string; message: string; created_at: string } | null = null;
 
