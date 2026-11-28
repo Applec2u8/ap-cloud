@@ -48,8 +48,8 @@ const BlobPage: React.FC = () => {
 
   const { isAdmin } = useAdmin();
   const {
-    repoInfo, commits, files,
-    loadingRepo, loadingFiles, repoError,
+    repoInfo, commits, activeCommit, files,
+    loadingRepo, loadingFiles, repoError, filesError,
     loadRepo, loadCommits, loadFiles,
   } = useRepo();
   const { visibilityMap } = useFileVisibility(repoInfo?.id);
@@ -66,8 +66,9 @@ const BlobPage: React.FC = () => {
       if (commitList.length === 0) {
         commitList = await loadCommits(repo.id);
       }
-      if (commitList.length > 0 && files.length === 0) {
-        await loadFiles(repo.id, commitList[0]);
+      const targetCommit = activeCommit ?? commitList[0];
+      if (targetCommit && files.length === 0) {
+        await loadFiles(repo.id, targetCommit);
       }
     })();
   }, [resolvedRepo]);
@@ -75,20 +76,20 @@ const BlobPage: React.FC = () => {
   const file = useMemo(() => files.find(f => f.path === filePath), [files, filePath]);
 
   const content = useMemo(() => {
-    if (!file || isImage(filePath)) return null;
+    if (!file?.content || isImage(filePath)) return null;
     try { return new TextDecoder('utf-8').decode(file.content); }
     catch { return '(Unable to decode file content)'; }
   }, [file, filePath]);
 
   const imageUrl = useMemo(() => {
-    if (!file || !isImage(filePath)) return null;
+    if (!file?.content || !isImage(filePath)) return null;
     return URL.createObjectURL(new Blob([file.content.buffer as ArrayBuffer]));
   }, [file, filePath]);
 
   const filename = filePath.split('/').pop() ?? filePath;
   const lang = getLanguage(filename);
   const lines = content ? content.split('\n').length : 0;
-  const sizeKb = file ? (file.content.length / 1024).toFixed(1) : '0';
+  const sizeKb = file?.content ? (file.content.length / 1024).toFixed(1) : '0';
 
   const handleCopy = () => {
     if (content) {
@@ -213,14 +214,14 @@ const BlobPage: React.FC = () => {
             </div>
           )}
 
-          {repoError && (
+          {(repoError || filesError) && !loadingRepo && !loadingFiles && (
             <div className="rounded-xl border border-red-500/20 bg-red-500/10 p-6 text-center">
               <AlertCircle className="mx-auto h-10 w-10 text-red-400 mb-2" />
-              <p className="text-sm text-red-400">{repoError}</p>
+              <p className="text-sm text-red-400">{repoError ?? filesError}</p>
             </div>
           )}
 
-          {!loadingRepo && !loadingFiles && !repoError && (
+          {!loadingRepo && !loadingFiles && !repoError && !filesError && (
             <div className="rounded-xl border border-border/60 bg-card overflow-hidden shadow-sm">
               {/* Breadcrumbs bar */}
               <div className="px-4 py-3 border-b border-border/60 bg-muted/40">

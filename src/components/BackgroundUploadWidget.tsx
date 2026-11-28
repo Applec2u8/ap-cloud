@@ -74,11 +74,18 @@ const BackgroundUploadWidget: React.FC = () => {
               <Upload className="inline h-3 w-3 mr-1 -mt-0.5 text-blue-500" />
               {task.commitMessage}
             </span>
-            {task.totalChunks > 0 && (
-              <span className="font-mono text-[11px] font-semibold text-foreground shrink-0">
-                {task.progress}%
-              </span>
-            )}
+            <div className="flex items-center gap-1.5 shrink-0 font-mono text-[11px]">
+              {task.totalBytes > 0 && (
+                <span className="text-muted-foreground">
+                  {(task.totalBytes / (1024 * 1024)).toFixed(2)} MB
+                </span>
+              )}
+              {task.totalChunks > 0 && (
+                <span className="font-semibold text-foreground">
+                  {task.progress}%
+                </span>
+              )}
+            </div>
           </div>
 
           {isActive && (
@@ -87,6 +94,9 @@ const BackgroundUploadWidget: React.FC = () => {
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] text-muted-foreground truncate">
                   {task.statusText}
+                  {task.totalChunks > 1 && task.status === 'uploading'
+                    ? ` (${task.uploadedChunks}/${task.totalChunks})`
+                    : ''}
                 </span>
                 <button
                   type="button"

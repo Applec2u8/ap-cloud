@@ -22,7 +22,7 @@
 //      - OR { message?: string, commit_hash?: string, files: [{ path: string, content: string, encoding?: "utf8" | "base64" }] }
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.0';
-import { unzipSync, zipSync } from 'https://esm.sh/fflate@0.8.2';
+import { zipSync } from 'https://esm.sh/fflate@0.8.2';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -244,15 +244,14 @@ Deno.serve(async (req: Request) => {
       zipBytes = buf;
     }
 
-    // 4. Validate the ZIP archive is readable & non-empty
-    let fileCount = 0;
-    try {
-      const parsed = unzipSync(zipBytes);
-      fileCount = Object.keys(parsed).filter((k) => !k.endsWith('/')).length;
-      if (fileCount === 0) {
-        return jsonResponse({ error: 'ZIP archive contains no files' }, 400);
-      }
-    } catch {
+    // 4. Lightweight ZIP header validation (avoids full unzipSync RAM spike in Deno)
+    if (
+      zipBytes.length < 4 ||
+      zipBytes[0] !== 0x50 ||
+      zipBytes[1] !== 0x4b ||
+      (zipBytes[2] !== 0x03 && zipBytes[2] !== 0x05) ||
+      (zipBytes[3] !== 0x04 && zipBytes[3] !== 0x06)
+    ) {
       return jsonResponse({ error: 'Invalid or corrupted ZIP archive' }, 400);
     }
 
@@ -276,16 +275,38 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: `Storage upload failed: ${uploadErr.message}` }, 500);
     }
 
-    // 7. Insert commit record into commits table
-    const { data: commitRow, error: commitErr } = await supabase
+    // 7. Insert commit record into commits table (with safe fallback if optional columns don't exist yet)
+    let { data: commitRow, error: commitErr } = await supabase
       .from('commits')
       .insert({
         repo_id: repoId,
         commit_hash: commitHash,
         message: finalMessage,
+        archive_size: zipBytes.byteLength,
+        chunk_count: 1,
+        storage_mode: 'direct',
       })
       .select('id, commit_hash, message, created_at')
       .single();
+
+    if (
+      commitErr &&
+      (commitErr.code === '42703' ||
+        commitErr.code === 'PGRST204' ||
+        /column .* does not exist|schema cache/i.test(commitErr.message ?? ''))
+    ) {
+      const fallback = await supabase
+        .from('commits')
+        .insert({
+          repo_id: repoId,
+          commit_hash: commitHash,
+          message: finalMessage,
+        })
+        .select('id, commit_hash, message, created_at')
+        .single();
+      commitRow = fallback.data;
+      commitErr = fallback.error;
+    }
 
     if (commitErr) {
       // Best-effort cleanup of uploaded zip if DB insert fails
@@ -306,7 +327,7 @@ Deno.serve(async (req: Request) => {
         repository_id: repoId,
         repository_name: repo.name,
         commit: commitRow,
-        file_count: fileCount,
+        archive_size: zipBytes.byteLength,
         storage_path: storagePath,
       },
       201,

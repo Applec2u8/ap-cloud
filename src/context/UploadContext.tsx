@@ -1,12 +1,14 @@
 import React, {
   createContext, useContext, useState, useRef, useEffect, useCallback,
 } from 'react';
-import ignore from 'ignore';
-import { zip } from 'fflate';
 import { supabase, supabaseUrl } from '../supabaseClient';
+import {
+  CHUNK_SIZE_BYTES,
+  DIRECT_UPLOAD_THRESHOLD_BYTES,
+  prepareUploadArchive,
+  type PreparedUploadArchive,
+} from '../lib/uploadPrep';
 
-const DEFAULT_IGNORES = ['node_modules', 'dist', '.git', '.next', '*.lock', 'package-lock.json'];
-const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB
 const LS_KEY = 'ap_cloud_upload_task_v1';
 const IDB_NAME = 'ap_cloud_upload_db';
 const IDB_STORE = 'zips';
@@ -20,6 +22,8 @@ export type UploadStatus =
   | 'cancelled'
   | 'error';
 
+export type CommitStorageMode = 'direct' | 'merged' | 'chunked';
+
 export interface UploadTask {
   id: string;
   repoId: string;
@@ -28,9 +32,11 @@ export interface UploadTask {
   commitMessage: string;
   commitHash: string;
   fileCount: number;
+  fileManifest?: { path: string; size: number }[];
   totalBytes: number;
   totalChunks: number;
   uploadedChunks: number;
+  storageMode?: CommitStorageMode;
   progress: number;
   status: UploadStatus;
   statusText: string;
@@ -47,6 +53,7 @@ interface UploadContextValue {
     repoName: string;
     files: { path: string; file: File }[];
     commitMessage: string;
+    preparedArchive?: PreparedUploadArchive;
   }) => Promise<void>;
   cancelUpload: () => void;
   dismissTask: () => void;
@@ -67,6 +74,15 @@ function generateCommitHash(): string {
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('')
     .substring(0, 7);
+}
+
+async function getFreshAccessToken(): Promise<string> {
+  const { data: sessionData } = await supabase.auth.getSession();
+  const token = sessionData?.session?.access_token;
+  if (!token) {
+    throw new Error('Not authenticated — please sign in as Admin again.');
+  }
+  return token;
 }
 
 // ─── IndexedDB helpers for persisting zipData across refresh ──────────────────
@@ -171,20 +187,32 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     });
   }, []);
 
-  const cleanupOrphanedChunks = useCallback(async (repoId: string, commitHash: string, count: number) => {
-    if (!repoId || !commitHash || count <= 0) return;
-    try {
-      const filesToRemove = Array.from(
-        { length: count },
-        (_, i) => `${repoId}/${commitHash}/chunks/part-${i}`,
-      );
-      for (let i = 0; i < filesToRemove.length; i += 50) {
-        await supabase.storage.from('repo-storage').remove(filesToRemove.slice(i, i + 50));
+  /**
+   * Cleans up all partial Storage objects for a failed or cancelled commit upload
+   * so no orphan chunks, source.zip, manifest.json, or metadata remain in Storage.
+   */
+  const cleanupOrphanedArtifacts = useCallback(
+    async (repoId: string, commitHash: string, chunkCount: number) => {
+      if (!repoId || !commitHash) return;
+      try {
+        const filesToRemove = [
+          `${repoId}/${commitHash}/source.zip`,
+          `${repoId}/${commitHash}/manifest.json`,
+          `${repoId}/${commitHash}/files.json`,
+          `${repoId}/${commitHash}/commit-meta.json`,
+        ];
+        for (let i = 0; i < Math.max(0, chunkCount); i++) {
+          filesToRemove.push(`${repoId}/${commitHash}/chunks/part-${i}`);
+        }
+        for (let i = 0; i < filesToRemove.length; i += 50) {
+          await supabase.storage.from('repo-storage').remove(filesToRemove.slice(i, i + 50));
+        }
+      } catch (err) {
+        console.error('Failed to cleanup orphaned upload artifacts:', err);
       }
-    } catch (err) {
-      console.error('Failed to cleanup chunks:', err);
-    }
-  }, []);
+    },
+    [],
+  );
 
   const runChunkedPipeline = useCallback(
     async (initialTask: UploadTask, zipData: Uint8Array, startFromChunk = 0) => {
@@ -194,45 +222,43 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       let currentUploaded = startFromChunk;
 
       try {
-        const { data: sessionData } = await supabase.auth.getSession();
-        const accessToken = sessionData?.session?.access_token;
-        if (!accessToken) {
-          throw new Error('Not authenticated — please sign in as Admin again.');
-        }
-
         const anonKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string;
         const { repoId, commitHash, totalChunks, totalBytes, commitMessage, repoName } = initialTask;
+        const isDirectSingleUpload =
+          totalBytes <= DIRECT_UPLOAD_THRESHOLD_BYTES && totalChunks === 1;
+        let finalStorageMode: CommitStorageMode = isDirectSingleUpload ? 'direct' : 'merged';
 
-        // 1. Upload remaining chunks with real AbortSignal support
-        for (let i = startFromChunk; i < totalChunks; i++) {
+        if (isDirectSingleUpload) {
+          // 1A. Direct single-request upload (<= 40 MB)
           if (abortController.signal.aborted) {
             throw new DOMException('Upload cancelled by user', 'AbortError');
           }
 
+          const accessToken = await getFreshAccessToken();
+          const sizeMb = (totalBytes / (1024 * 1024)).toFixed(2);
           updateTask((prev) =>
             prev
               ? {
                   ...prev,
                   status: 'uploading',
-                  statusText: `Uploading chunk ${i + 1} / ${totalChunks}...`,
+                  statusText: `Uploading single archive (${sizeMb} MB)...`,
+                  progress: 25,
                   updatedAt: Date.now(),
                 }
               : prev,
           );
 
-          const chunk = zipData.slice(i * CHUNK_SIZE, Math.min((i + 1) * CHUNK_SIZE, totalBytes));
-          const chunkPath = `${repoId}/${commitHash}/chunks/part-${i}`;
-          const uploadUrl = `${supabaseUrl}/storage/v1/object/repo-storage/${chunkPath}`;
-
+          const finalPath = `${repoId}/${commitHash}/source.zip`;
+          const uploadUrl = `${supabaseUrl}/storage/v1/object/repo-storage/${finalPath}`;
           const res = await fetch(uploadUrl, {
             method: 'POST',
             headers: {
               apikey: anonKey,
               Authorization: `Bearer ${accessToken}`,
-              'Content-Type': 'application/octet-stream',
+              'Content-Type': 'application/zip',
               'x-upsert': 'true',
             },
-            body: chunk,
+            body: zipData as unknown as BodyInit,
             signal: abortController.signal,
           });
 
@@ -245,74 +271,193 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             } catch {
               // ignore
             }
-            throw new Error(`Chunk ${i + 1}/${totalChunks} failed (${res.status}): ${msg}`);
+            throw new Error(`Direct upload failed (${res.status}): ${msg}`);
           }
 
-          currentUploaded = i + 1;
-          const pct = Math.round((currentUploaded / totalChunks) * 85);
-
+          currentUploaded = 1;
           updateTask((prev) =>
             prev
               ? {
                   ...prev,
-                  uploadedChunks: currentUploaded,
-                  progress: pct,
+                  uploadedChunks: 1,
+                  progress: 90,
                   updatedAt: Date.now(),
                 }
               : prev,
           );
-        }
+        } else {
+          // 1B. Chunked upload (> 40 MB, 5 MB per chunk) with AbortSignal support
+          for (let i = startFromChunk; i < totalChunks; i++) {
+            if (abortController.signal.aborted) {
+              throw new DOMException('Upload cancelled by user', 'AbortError');
+            }
 
-        if (abortController.signal.aborted) {
-          throw new DOMException('Upload cancelled by user', 'AbortError');
-        }
+            const accessToken = await getFreshAccessToken();
+            updateTask((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    status: 'uploading',
+                    statusText: `Uploading chunk ${i + 1} / ${totalChunks} (5 MB each)...`,
+                    updatedAt: Date.now(),
+                  }
+                : prev,
+            );
 
-        // 2. Merge chunks via Edge Function (with AbortSignal + detailed error extraction)
-        updateTask((prev) =>
-          prev
-            ? {
-                ...prev,
-                status: 'merging',
-                statusText: 'Merging chunks on server...',
-                progress: 90,
-                updatedAt: Date.now(),
+            const chunk = zipData.slice(
+              i * CHUNK_SIZE_BYTES,
+              Math.min((i + 1) * CHUNK_SIZE_BYTES, totalBytes),
+            );
+            const chunkPath = `${repoId}/${commitHash}/chunks/part-${i}`;
+            const uploadUrl = `${supabaseUrl}/storage/v1/object/repo-storage/${chunkPath}`;
+
+            const res = await fetch(uploadUrl, {
+              method: 'POST',
+              headers: {
+                apikey: anonKey,
+                Authorization: `Bearer ${accessToken}`,
+                'Content-Type': 'application/octet-stream',
+                'x-upsert': 'true',
+              },
+              body: chunk,
+              signal: abortController.signal,
+            });
+
+            if (!res.ok) {
+              const errText = await res.text().catch(() => '');
+              let msg = errText;
+              try {
+                const j = JSON.parse(errText);
+                msg = j.message || j.error || errText;
+              } catch {
+                // ignore
               }
-            : prev,
-        );
+              throw new Error(`Chunk ${i + 1}/${totalChunks} failed (${res.status}): ${msg}`);
+            }
 
-        const mergeRes = await fetch(`${supabaseUrl}/functions/v1/merge-chunks`, {
-          method: 'POST',
-          headers: {
-            apikey: anonKey,
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            repoId,
-            commitHash,
-            totalChunks,
-            totalSize: totalBytes,
-          }),
-          signal: abortController.signal,
-        });
+            currentUploaded = i + 1;
+            const pct = Math.round((currentUploaded / totalChunks) * 85);
 
-        if (!mergeRes.ok) {
-          const errText = await mergeRes.text().catch(() => '');
-          let msg = `Edge Function error (${mergeRes.status})`;
-          try {
-            const j = JSON.parse(errText);
-            if (j.error) msg = j.error;
-          } catch {
-            if (errText) msg = errText;
+            updateTask((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    uploadedChunks: currentUploaded,
+                    progress: pct,
+                    updatedAt: Date.now(),
+                  }
+                : prev,
+            );
           }
-          throw new Error(msg);
+
+          if (abortController.signal.aborted) {
+            throw new DOMException('Upload cancelled by user', 'AbortError');
+          }
+
+          // 2. Merge chunks via Edge Function
+          updateTask((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: 'merging',
+                  statusText: 'Merging chunks on server...',
+                  progress: 90,
+                  updatedAt: Date.now(),
+                }
+              : prev,
+          );
+
+          const mergeToken = await getFreshAccessToken();
+          const mergeRes = await fetch(`${supabaseUrl}/functions/v1/merge-chunks`, {
+            method: 'POST',
+            headers: {
+              apikey: anonKey,
+              Authorization: `Bearer ${mergeToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              repoId,
+              commitHash,
+              totalChunks,
+              totalSize: totalBytes,
+            }),
+            signal: abortController.signal,
+          });
+
+          if (!mergeRes.ok) {
+            const errText = await mergeRes.text().catch(() => '');
+            let msg = `Edge Function error (${mergeRes.status})`;
+            try {
+              const j = JSON.parse(errText);
+              if (j.error) msg = j.error;
+            } catch {
+              if (errText) msg = errText;
+            }
+
+            const isSizeLimit =
+              mergeRes.status === 413 ||
+              /exceeded the maximum allowed size|payload too large|entity too large/i.test(msg);
+
+            if (isSizeLimit) {
+              finalStorageMode = 'chunked';
+              updateTask((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      status: 'merging',
+                      statusText: 'Saving chunked manifest (>50 MB archive)...',
+                      progress: 93,
+                      storageMode: 'chunked',
+                      updatedAt: Date.now(),
+                    }
+                  : prev,
+              );
+
+              const manifestPath = `${repoId}/${commitHash}/manifest.json`;
+              const manifestBody = JSON.stringify({
+                version: 1,
+                chunked: true,
+                totalChunks,
+                totalSize: totalBytes,
+                chunkPattern: 'chunks/part-{i}',
+                createdAt: new Date().toISOString(),
+              });
+
+              const manifestRes = await fetch(
+                `${supabaseUrl}/storage/v1/object/repo-storage/${manifestPath}`,
+                {
+                  method: 'POST',
+                  headers: {
+                    apikey: anonKey,
+                    Authorization: `Bearer ${mergeToken}`,
+                    'Content-Type': 'application/json',
+                    'x-upsert': 'true',
+                  },
+                  body: manifestBody,
+                  signal: abortController.signal,
+                },
+              );
+
+              if (!manifestRes.ok) {
+                const mErr = await manifestRes.text().catch(() => '');
+                throw new Error(`${msg} (manifest fallback failed: ${mErr})`);
+              }
+            } else {
+              throw new Error(msg);
+            }
+          } else {
+            const mergeJson = (await mergeRes.json().catch(() => ({}))) as { chunked?: boolean };
+            if (mergeJson.chunked) {
+              finalStorageMode = 'chunked';
+            }
+          }
         }
 
         if (abortController.signal.aborted) {
           throw new DOMException('Upload cancelled by user', 'AbortError');
         }
 
-        // 3. Record commit in DB
+        // 3. Record commit metadata in DB (with safe fallback if optional columns don't exist yet)
         updateTask((prev) =>
           prev
             ? {
@@ -320,6 +465,7 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 status: 'committing',
                 statusText: 'Recording commit...',
                 progress: 96,
+                storageMode: finalStorageMode,
                 updatedAt: Date.now(),
               }
             : prev,
@@ -329,8 +475,28 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           repo_id: repoId,
           commit_hash: commitHash,
           message: commitMessage,
+          archive_size: totalBytes,
+          chunk_count: totalChunks,
+          storage_mode: finalStorageMode,
         });
-        if (commitErr) throw commitErr;
+
+        if (commitErr) {
+          const isMissingCol =
+            commitErr.code === '42703' ||
+            commitErr.code === 'PGRST204' ||
+            /column .* does not exist|schema cache/i.test(commitErr.message ?? '');
+
+          if (isMissingCol) {
+            const { error: fallbackErr } = await supabase.from('commits').insert({
+              repo_id: repoId,
+              commit_hash: commitHash,
+              message: commitMessage,
+            });
+            if (fallbackErr) throw fallbackErr;
+          } else {
+            throw commitErr;
+          }
+        }
 
         await deleteZipFromIdb(initialTask.id);
 
@@ -341,13 +507,13 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 status: 'completed',
                 statusText: 'Upload complete!',
                 progress: 100,
+                storageMode: finalStorageMode,
                 error: null,
                 updatedAt: Date.now(),
               }
             : prev,
         );
 
-        // Notify any active RepositoryPage / RepoContext listeners
         window.dispatchEvent(
           new CustomEvent('ap-cloud:upload-completed', {
             detail: { repoId, repoName, commitHash },
@@ -365,13 +531,17 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               ? {
                   ...prev,
                   status: 'cancelled',
-                  statusText: 'Cleaning up partial chunks...',
+                  statusText: 'Cleaning up uploaded files...',
                   error: 'Upload cancelled by user.',
                   updatedAt: Date.now(),
                 }
               : prev,
           );
-          await cleanupOrphanedChunks(initialTask.repoId, initialTask.commitHash, currentUploaded);
+          await cleanupOrphanedArtifacts(
+            initialTask.repoId,
+            initialTask.commitHash,
+            Math.max(currentUploaded, initialTask.totalChunks),
+          );
           await deleteZipFromIdb(initialTask.id);
           updateTask((prev) =>
             prev
@@ -385,6 +555,11 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           );
         } else {
           const msg = err instanceof Error ? err.message : 'An error occurred during upload.';
+          await cleanupOrphanedArtifacts(
+            initialTask.repoId,
+            initialTask.commitHash,
+            Math.max(currentUploaded, initialTask.totalChunks),
+          );
           await deleteZipFromIdb(initialTask.id);
           updateTask((prev) =>
             prev
@@ -404,7 +579,7 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       }
     },
-    [cleanupOrphanedChunks, updateTask],
+    [cleanupOrphanedArtifacts, updateTask],
   );
 
   // Resume interrupted upload after browser refresh
@@ -439,11 +614,13 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       repoName,
       files,
       commitMessage,
+      preparedArchive,
     }: {
       owner: string;
       repoName: string;
       files: { path: string; file: File }[];
       commitMessage: string;
+      preparedArchive?: PreparedUploadArchive;
     }) => {
       if (taskRef.current && isStatusActive(taskRef.current.status)) {
         throw new Error('An upload is already in progress. Cancel or wait for it to finish.');
@@ -460,13 +637,14 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         owner,
         commitMessage,
         commitHash: '',
-        fileCount: files.length,
-        totalBytes: 0,
-        totalChunks: 0,
+        fileCount: preparedArchive?.validFilesCount ?? files.length,
+        totalBytes: preparedArchive?.zipBytes ?? 0,
+        totalChunks: preparedArchive?.chunkCount ?? 0,
         uploadedChunks: 0,
+        storageMode: preparedArchive ? (preparedArchive.isDirect ? 'direct' : 'merged') : undefined,
         progress: 0,
         status: 'preparing',
-        statusText: 'Analyzing files...',
+        statusText: preparedArchive ? 'Preparing upload...' : 'Analyzing & zipping files...',
         error: null,
         startedAt: Date.now(),
         updatedAt: Date.now(),
@@ -474,68 +652,12 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       updateTask(baseTask);
 
       try {
-        // 1. Parse ap-cloud.json
-        const configEntry = files.find((f) => f.path === 'ap-cloud.json');
-        let customIgnores: string[] = [];
-        if (configEntry) {
-          try {
-            const config = JSON.parse(await configEntry.file.text());
-            if (Array.isArray(config.ignore)) customIgnores = config.ignore;
-          } catch {
-            console.warn('Failed to parse ap-cloud.json');
-          }
-        }
-
-        // 2. Filter ignored files
-        const ig = ignore().add(DEFAULT_IGNORES).add(customIgnores);
-        const validFiles = files.filter((f) => {
-          try {
-            return !ig.ignores(f.path);
-          } catch {
-            return true;
-          }
-        });
-        if (validFiles.length === 0) {
-          throw new Error('No valid files after applying ignore rules.');
-        }
+        const archive = preparedArchive ?? (await prepareUploadArchive(files));
 
         if (abortController.signal.aborted) {
           throw new DOMException('Upload cancelled by user', 'AbortError');
         }
 
-        updateTask((prev) =>
-          prev
-            ? {
-                ...prev,
-                fileCount: validFiles.length,
-                statusText: `Zipping ${validFiles.length} files...`,
-                updatedAt: Date.now(),
-              }
-            : prev,
-        );
-
-        // 3. Zip files
-        const zipInput: Record<string, Uint8Array> = {};
-        await Promise.all(
-          validFiles.map(async (f) => {
-            const buf = await f.file.arrayBuffer();
-            zipInput[f.path] = new Uint8Array(buf);
-          }),
-        );
-
-        if (abortController.signal.aborted) {
-          throw new DOMException('Upload cancelled by user', 'AbortError');
-        }
-
-        const zipData = await new Promise<Uint8Array>((resolve, reject) => {
-          zip(zipInput, (err, data) => (err ? reject(err) : resolve(data)));
-        });
-
-        if (abortController.signal.aborted) {
-          throw new DOMException('Upload cancelled by user', 'AbortError');
-        }
-
-        // 4. Fetch repository ID
         const { data: repoData, error: repoErr } = await supabase
           .from('repositories')
           .select('id')
@@ -546,24 +668,26 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
 
         const commitHash = generateCommitHash();
-        const totalChunks = Math.ceil(zipData.length / CHUNK_SIZE);
-
         const readyTask: UploadTask = {
           ...baseTask,
           repoId: repoData.id,
           commitHash,
-          fileCount: validFiles.length,
-          totalBytes: zipData.length,
-          totalChunks,
+          fileCount: archive.validFilesCount,
+          fileManifest: archive.fileManifest,
+          totalBytes: archive.zipBytes,
+          totalChunks: archive.chunkCount,
+          storageMode: archive.isDirect ? 'direct' : 'merged',
           status: 'uploading',
-          statusText: `Uploading chunk 1 / ${totalChunks}...`,
+          statusText: archive.isDirect
+            ? `Uploading single archive (${(archive.zipBytes / (1024 * 1024)).toFixed(2)} MB)...`
+            : `Uploading chunk 1 / ${archive.chunkCount} (5 MB each)...`,
           updatedAt: Date.now(),
         };
 
-        await saveZipToIdb(tempId, zipData);
+        await saveZipToIdb(tempId, archive.zipData);
         updateTask(readyTask);
 
-        await runChunkedPipeline(readyTask, zipData, 0);
+        await runChunkedPipeline(readyTask, archive.zipData, 0);
       } catch (err: unknown) {
         const isAbort =
           (err instanceof DOMException && err.name === 'AbortError') ||
@@ -590,6 +714,7 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     } else if (taskRef.current && isStatusActive(taskRef.current.status)) {
+      const stale = taskRef.current;
       updateTask((prev) =>
         prev
           ? {
@@ -601,9 +726,12 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             }
           : prev,
       );
-      void deleteZipFromIdb(taskRef.current.id);
+      if (stale.repoId && stale.commitHash) {
+        void cleanupOrphanedArtifacts(stale.repoId, stale.commitHash, stale.totalChunks);
+      }
+      void deleteZipFromIdb(stale.id);
     }
-  }, [updateTask]);
+  }, [cleanupOrphanedArtifacts, updateTask]);
 
   const dismissTask = useCallback(() => {
     if (taskRef.current && isStatusActive(taskRef.current.status)) return;

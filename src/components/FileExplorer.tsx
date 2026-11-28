@@ -28,7 +28,15 @@ export interface TreeNode {
   name: string;
   fullPath: string;
   isDir: boolean;
+  size?: number;
   children: TreeNode[];
+}
+
+function formatNodeSize(bytes?: number): string {
+  if (bytes === undefined || bytes === null) return '';
+  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
 }
 
 function buildTree(files: RepoFile[], basePath: string): TreeNode[] {
@@ -55,7 +63,13 @@ function buildTree(files: RepoFile[], basePath: string): TreeNode[] {
 
       let child = node.children.find(c => c.name === part);
       if (!child) {
-        child = { name: part, fullPath, isDir: !isLast, children: [] };
+        child = {
+          name: part,
+          fullPath,
+          isDir: !isLast,
+          size: isLast ? file.size : undefined,
+          children: [],
+        };
         node.children.push(child);
       }
       if (!isLast) node = child;
@@ -264,6 +278,12 @@ const TreeRow: React.FC<TreeRowProps> = ({
         </span>
         {isPrivateForUser && <Lock className="h-3 w-3 text-orange-400/70 flex-shrink-0 ml-1" />}
       </button>
+
+      {node.size !== undefined && (
+        <span className="text-[11px] font-mono text-muted-foreground/70 flex-shrink-0 tabular-nums">
+          {formatNodeSize(node.size)}
+        </span>
+      )}
 
       {isAdmin && (
         <div className="flex-shrink-0 ml-1">

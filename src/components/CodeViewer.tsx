@@ -42,7 +42,7 @@ const CodeViewer: React.FC<CodeViewerProps> = ({ file, onClose }) => {
   const image = isImage(filename);
 
   const content = useMemo(() => {
-    if (binary) return null;
+    if (binary || !file.content) return null;
     try {
       return new TextDecoder('utf-8').decode(file.content);
     } catch {
@@ -51,7 +51,7 @@ const CodeViewer: React.FC<CodeViewerProps> = ({ file, onClose }) => {
   }, [file.content, binary]);
 
   const imageUrl = useMemo(() => {
-    if (!image) return null;
+    if (!image || !file.content) return null;
     const blob = new Blob([file.content.buffer as ArrayBuffer]);
     return URL.createObjectURL(blob);
   }, [file.content, image]);
@@ -75,7 +75,7 @@ const CodeViewer: React.FC<CodeViewerProps> = ({ file, onClose }) => {
           <div className="flex items-center gap-2 min-w-0">
             <span className="text-sm font-mono text-[#7ee787] truncate">{file.path}</span>
             <span className="text-xs text-muted-foreground flex-shrink-0">
-              ({(file.content.length / 1024).toFixed(1)} KB)
+              ({((file.content?.length ?? file.size ?? 0) / 1024).toFixed(1)} KB)
             </span>
           </div>
           <div className="flex items-center gap-2 flex-shrink-0 ml-4">

@@ -66,7 +66,7 @@ const TreePage: React.FC = () => {
       : f.path.toLowerCase();
     return name === 'readme.md';
   });
-  const readmeContent = readme ? new TextDecoder().decode(readme.content) : null;
+  const readmeContent = readme?.content ? new TextDecoder().decode(readme.content) : null;
 
   return (
     <div className="flex min-h-screen flex-col bg-background text-foreground">

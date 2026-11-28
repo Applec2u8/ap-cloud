@@ -69,7 +69,8 @@ const RepositoryPage: React.FC = () => {
       if (commitList.length === 0) {
         commitList = await loadCommits(repo.id);
       }
-      if (commitList.length > 0 && files.length === 0) {
+      // Always load files for the latest commit on mount (uses in-memory cache if already loaded)
+      if (commitList.length > 0) {
         await loadFiles(repo.id, commitList[0]);
       }
 
@@ -158,11 +159,25 @@ const RepositoryPage: React.FC = () => {
 
     setDeletingCommitId(commit.id);
     try {
-      // 1. Remove archive from repo-storage (best-effort)
-      const storagePath = `${repoInfo.id}/${commit.commit_hash}/source.zip`;
+      // 1. Remove ALL archive artifacts from repo-storage (best-effort)
+      //    Covers: source.zip (direct/merged), manifest.json + chunks (chunked mode), files.json
+      const prefix = `${repoInfo.id}/${commit.commit_hash}`;
+      const pathsToRemove = [
+        `${prefix}/source.zip`,
+        `${prefix}/manifest.json`,
+        `${prefix}/files.json`,
+        `${prefix}/commit-meta.json`,
+      ];
+      // Try to list chunk files
+      const { data: chunkList } = await supabase.storage
+        .from('repo-storage')
+        .list(`${prefix}/chunks`);
+      if (chunkList && chunkList.length > 0) {
+        chunkList.forEach((f) => pathsToRemove.push(`${prefix}/chunks/${f.name}`));
+      }
       const { error: storageErr } = await supabase.storage
         .from('repo-storage')
-        .remove([storagePath]);
+        .remove(pathsToRemove);
       if (storageErr) {
         console.warn('Storage delete warning:', storageErr.message);
       }
@@ -203,9 +218,11 @@ const RepositoryPage: React.FC = () => {
     }
   };
 
-  // All .md files sorted: README.md first, then others by path
+  // All .md files sorted: README.md first, then others by path (only when content is loaded)
   const mdFiles = useMemo(() => files
-    .filter(f => f.path.toLowerCase().endsWith('.md'))
+    .filter((f): f is typeof f & { content: Uint8Array } =>
+      f.path.toLowerCase().endsWith('.md') && f.content !== undefined,
+    )
     .sort((a, b) => {
       const aIsReadme = a.path.toLowerCase() === 'readme.md';
       const bIsReadme = b.path.toLowerCase() === 'readme.md';
@@ -630,6 +647,23 @@ const RepositoryPage: React.FC = () => {
                                   <Badge variant="outline" className="text-[10px] px-1.5 py-0 bg-blue-500/15 text-blue-400 border-blue-500/30 whitespace-nowrap">
                                     active
                                   </Badge>
+                                )}
+                                {commit.archive_size != null && commit.archive_size > 0 ? (
+                                  <span className="text-[11px] text-muted-foreground font-mono flex items-center gap-1 whitespace-nowrap">
+                                    <span>{(commit.archive_size / (1024 * 1024)).toFixed(2)} MB</span>
+                                    <span>·</span>
+                                    <span>
+                                      {commit.chunk_count != null && commit.chunk_count > 1
+                                        ? `${commit.chunk_count} chunks`
+                                        : commit.chunk_count === 1
+                                          ? '1 chunk (direct)'
+                                          : 'archive'}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] text-muted-foreground/70 bg-muted/50 px-1.5 py-0.5 rounded border border-border/40 whitespace-nowrap">
+                                    legacy archive
+                                  </span>
                                 )}
                               </div>
                             </div>

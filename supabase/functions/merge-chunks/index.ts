@@ -140,6 +140,48 @@ serve(async (req) => {
       } catch {
         // keep raw text
       }
+
+      const isSizeLimit =
+        uploadRes.status === 413 ||
+        /exceeded the maximum allowed size|payload too large|entity too large/i.test(parsedMsg);
+
+      // If Storage rejects a single merged object (> 50 MB on Free plan / bucket limit),
+      // keep the 5 MB chunks intact and save a lightweight manifest.json instead.
+      if (isSizeLimit) {
+        const supabase = createClient(supabaseUrl, supabaseServiceKey);
+        const manifestPath = `${repoId}/${commitHash}/manifest.json`;
+        const manifest = JSON.stringify({
+          version: 1,
+          chunked: true,
+          totalChunks,
+          totalSize: contentLength ?? null,
+          chunkPattern: 'chunks/part-{i}',
+          createdAt: new Date().toISOString(),
+        });
+
+        const { error: manifestErr } = await supabase.storage
+          .from(BUCKET)
+          .upload(manifestPath, new Blob([manifest], { type: 'application/json' }), {
+            contentType: 'application/json',
+            upsert: true,
+          });
+
+        if (manifestErr) {
+          return jsonResponse(
+            { error: `Size limit reached and manifest save failed: ${manifestErr.message}` },
+            500,
+          );
+        }
+
+        return jsonResponse({
+          success: true,
+          chunked: true,
+          path: manifestPath,
+          commitHash,
+          totalSize: contentLength,
+        });
+      }
+
       return jsonResponse(
         {
           error: `Storage upload failed (${uploadRes.status}): ${parsedMsg}`,

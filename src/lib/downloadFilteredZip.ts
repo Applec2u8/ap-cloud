@@ -2,6 +2,7 @@ import { supabase } from '../supabaseClient';
 import { unzip, zip as rezip } from 'fflate';
 import type { VisibilityMap } from '../hooks/useFileVisibility';
 import { getEffectiveVisibility } from '../hooks/useFileVisibility';
+import { downloadRepoArchiveBytes } from './repoArchive';
 
 /**
  * Downloads a source.zip from Supabase Storage, filters out all private
@@ -26,25 +27,38 @@ export async function downloadFilteredZip(
 ): Promise<void> {
   const storagePath = `${repoId}/${commitHash}/source.zip`;
 
-  // Admins or repos with no private paths → just redirect to signed URL
+  // Admins or repos with no private paths → just redirect to signed URL if source.zip exists
   const hasPrivate = Object.values(visibilityMap).some(v => v === false);
   if (isAdmin || !hasPrivate) {
     const { data } = await supabase.storage
       .from('repo-storage')
       .createSignedUrl(storagePath, 60);
-    if (!data?.signedUrl) throw new Error('Could not generate download URL');
-    window.open(data.signedUrl, '_blank');
-    return;
+    if (data?.signedUrl) {
+      // Verify source.zip actually exists before opening (otherwise fall through to chunked manifest)
+      const headRes = await fetch(data.signedUrl, { method: 'HEAD' }).catch(() => null);
+      if (headRes?.ok) {
+        window.open(data.signedUrl, '_blank');
+        return;
+      }
+    }
   }
 
-  // Non-admin + repo has private paths → download, filter, repack
-  const { data: blob, error } = await supabase.storage
-    .from('repo-storage')
-    .download(storagePath);
+  // Download (supports both source.zip and >50 MB chunked manifest.json)
+  const uint8 = await downloadRepoArchiveBytes(repoId, commitHash);
 
-  if (error || !blob) throw new Error(`Could not download archive: ${error?.message ?? 'no data'}`);
-
-  const uint8 = new Uint8Array(await blob.arrayBuffer());
+  // If no private paths (e.g. chunked manifest download for admin/public), download directly
+  if (isAdmin || !hasPrivate) {
+    const downloadBlob = new Blob([uint8 as unknown as BlobPart], { type: 'application/zip' });
+    const url = URL.createObjectURL(downloadBlob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${repoName}-${commitHash.slice(0, 7)}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    return;
+  }
 
   // Unzip original
   const unzipped = await new Promise<Record<string, Uint8Array>>((resolve, reject) => {
