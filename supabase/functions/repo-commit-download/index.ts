@@ -233,19 +233,7 @@ Deno.serve(async (req: Request) => {
       return jsonError('No matching commit found for this repository', 404);
     }
 
-    // 4. Download source.zip from repo-storage
-    const storagePath = `${repoId}/${commitRow.commit_hash}/source.zip`;
-    const { data: zipBlob, error: storageErr } = await supabase.storage
-      .from('repo-storage')
-      .download(storagePath);
-
-    if (storageErr || !zipBlob) {
-      return jsonError(`Commit archive not found: ${storageErr?.message ?? 'no data'}`, 404);
-    }
-
-    const rawBytes = new Uint8Array(await zipBlob.arrayBuffer());
-
-    // 5. Strictly filter out private files/folders from file_visibility
+    // 4. Load file_visibility rules first so we know if filtering is required
     const { data: visRows } = await supabase
       .from('file_visibility')
       .select('path, is_public')
@@ -255,23 +243,118 @@ Deno.serve(async (req: Request) => {
     for (const row of visRows ?? []) {
       visibilityMap[row.path] = row.is_public;
     }
-
     const hasPrivate = Object.values(visibilityMap).some((v) => v === false);
-    let outputBytes: Uint8Array = rawBytes;
 
-    if (hasPrivate) {
-      const unzipped = unzipSync(rawBytes);
-      const filtered: Record<string, Uint8Array> = {};
+    // 5. Download source.zip from repo-storage (or fallback to chunked manifest.json for >50 MB commits)
+    const storagePath = `${repoId}/${commitRow.commit_hash}/source.zip`;
+    const { data: zipBlob, error: storageErr } = await supabase.storage
+      .from('repo-storage')
+      .download(storagePath);
 
-      for (const [name, content] of Object.entries(unzipped)) {
-        const checkPath = name.endsWith('/') ? name.slice(0, -1) : name;
-        if (!checkPath) continue;
-        if (getEffectiveVisibility(checkPath, visibilityMap)) {
-          filtered[name] = content;
+    let outputBytes: Uint8Array | null = null;
+    let chunkedStream: { body: ReadableStream<Uint8Array>; totalSize: number } | null = null;
+
+    if (!storageErr && zipBlob) {
+      const rawBytes = new Uint8Array(await zipBlob.arrayBuffer());
+      outputBytes = rawBytes;
+
+      if (hasPrivate) {
+        const unzipped = unzipSync(rawBytes);
+        const filtered: Record<string, Uint8Array> = {};
+        for (const [name, content] of Object.entries(unzipped)) {
+          const checkPath = name.endsWith('/') ? name.slice(0, -1) : name;
+          if (!checkPath) continue;
+          if (getEffectiveVisibility(checkPath, visibilityMap)) {
+            filtered[name] = content;
+          }
         }
+        outputBytes = zipSync(filtered, { level: 0 });
+      }
+    } else {
+      // Fallback for >50 MB chunked commits (manifest.json + chunks/part-*)
+      const manifestPath = `${repoId}/${commitRow.commit_hash}/manifest.json`;
+      const { data: manifestBlob, error: manifestErr } = await supabase.storage
+        .from('repo-storage')
+        .download(manifestPath);
+
+      if (manifestErr || !manifestBlob) {
+        return jsonError(`Commit archive not found: ${storageErr?.message ?? 'no data'}`, 404);
       }
 
-      outputBytes = zipSync(filtered, { level: 0 });
+      const manifest = JSON.parse(await manifestBlob.text()) as {
+        chunked?: boolean;
+        totalChunks?: number;
+        totalSize?: number;
+      };
+      const totalChunks = Number(manifest?.totalChunks ?? 0);
+      if (!manifest?.chunked || !Number.isInteger(totalChunks) || totalChunks <= 0) {
+        return jsonError('Invalid chunked commit manifest', 500);
+      }
+
+      if (!hasPrivate && typeof manifest.totalSize === 'number' && manifest.totalSize > 0) {
+        // Stream chunks sequentially with ~0 RAM overhead
+        const body = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            try {
+              for (let i = 0; i < totalChunks; i++) {
+                const partPath = `${repoId}/${commitRow.commit_hash}/chunks/part-${i}`;
+                const { data: partBlob, error: partErr } = await supabase.storage
+                  .from('repo-storage')
+                  .download(partPath);
+                if (partErr || !partBlob) {
+                  throw new Error(`Missing chunk ${i}`);
+                }
+                const reader = partBlob.stream().getReader();
+                while (true) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  if (value) controller.enqueue(value);
+                }
+              }
+              controller.close();
+            } catch (e) {
+              controller.error(e);
+            }
+          },
+        });
+        chunkedStream = { body, totalSize: manifest.totalSize };
+      } else {
+        // Merge chunks in memory to filter out private files
+        const parts: Uint8Array[] = [];
+        let totalLen = 0;
+        for (let i = 0; i < totalChunks; i++) {
+          const partPath = `${repoId}/${commitRow.commit_hash}/chunks/part-${i}`;
+          const { data: partBlob, error: partErr } = await supabase.storage
+            .from('repo-storage')
+            .download(partPath);
+          if (partErr || !partBlob) {
+            return jsonError(`Missing chunk ${i} in commit archive`, 500);
+          }
+          const arr = new Uint8Array(await partBlob.arrayBuffer());
+          parts.push(arr);
+          totalLen += arr.byteLength;
+        }
+        const merged = new Uint8Array(totalLen);
+        let offset = 0;
+        for (const p of parts) {
+          merged.set(p, offset);
+          offset += p.byteLength;
+        }
+        if (hasPrivate) {
+          const unzipped = unzipSync(merged);
+          const filtered: Record<string, Uint8Array> = {};
+          for (const [name, content] of Object.entries(unzipped)) {
+            const checkPath = name.endsWith('/') ? name.slice(0, -1) : name;
+            if (!checkPath) continue;
+            if (getEffectiveVisibility(checkPath, visibilityMap)) {
+              filtered[name] = content;
+            }
+          }
+          outputBytes = zipSync(filtered, { level: 0 });
+        } else {
+          outputBytes = merged;
+        }
+      }
     }
 
     // 6. Update last_used_at & log download (non-blocking)
@@ -299,13 +382,16 @@ Deno.serve(async (req: Request) => {
     const safeRepoName = repo.name.replace(/[^a-zA-Z0-9._-]/g, '_');
     const shortHash = commitRow.commit_hash.slice(0, 7);
 
-    return new Response(outputBytes, {
+    const responseBody = chunkedStream ? chunkedStream.body : outputBytes!;
+    const contentLength = chunkedStream ? chunkedStream.totalSize : outputBytes!.byteLength;
+
+    return new Response(responseBody, {
       status: 200,
       headers: {
         ...corsHeaders,
         'Content-Type': 'application/zip',
         'Content-Disposition': `attachment; filename="${safeRepoName}-${shortHash}.zip"`,
-        'Content-Length': String(outputBytes.byteLength),
+        'Content-Length': String(contentLength),
         'Cache-Control': 'no-store',
         'X-Commit-Hash': commitRow.commit_hash,
       },

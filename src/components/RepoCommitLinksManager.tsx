@@ -72,7 +72,7 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
   const [refreshingCommit, setRefreshingCommit] = useState(false);
   const [busyType, setBusyType] = useState<RepoCommitLinkType | null>(null);
   const [copiedType, setCopiedType] = useState<RepoCommitLinkType | null>(null);
-  const [copiedSnippet, setCopiedSnippet] = useState<'curl' | 'json' | 'restore' | null>(null);
+  const [copiedSnippet, setCopiedSnippet] = useState<'curl' | 'json' | 'restore' | 'chunked' | null>(null);
   const [revealUploadUrl, setRevealUploadUrl] = useState(false);
   const [showDownloadUsage, setShowDownloadUsage] = useState(false);
   const [showUsage, setShowUsage] = useState(false);
@@ -211,7 +211,7 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
     setTimeout(() => setCopiedType(null), 2000);
   };
 
-  const handleCopySnippet = async (text: string, key: 'curl' | 'json' | 'restore') => {
+  const handleCopySnippet = async (text: string, key: 'curl' | 'json' | 'restore' | 'chunked') => {
     await navigator.clipboard.writeText(text);
     setCopiedSnippet(key);
     setTimeout(() => setCopiedSnippet(null), 2000);
@@ -234,6 +234,10 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
 
   const jsonExample = uploadUrl
     ? `curl -X POST "${uploadUrl}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"message":"Auto commit","files":[{"path":"README.md","content":"# Updated"}]}'`
+    : '';
+
+  const chunkedExample = uploadUrl
+    ? `# 1. Upload each chunk (<= 45 MB each; chunk 0 returns commit_hash)\ncurl -X POST "${uploadUrl}&action=chunk&commit_hash=abc1234&chunk_index=0&total_chunks=2" \\\n  -H "Content-Type: application/octet-stream" --data-binary @part-0\ncurl -X POST "${uploadUrl}&action=chunk&commit_hash=abc1234&chunk_index=1&total_chunks=2" \\\n  -H "Content-Type: application/octet-stream" --data-binary @part-1\n# 2. Finalize & create commit (verifies all chunks, rolls back on error)\ncurl -X POST "${uploadUrl}&action=finalize&commit_hash=abc1234&total_chunks=2&message=Large+upload"`
     : '';
 
   return (
@@ -663,6 +667,36 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
                           {revealUploadUrl
                             ? jsonExample
                             : maskTokenUrl(jsonExample, uploadLink.token)}
+                        </pre>
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                            Chunked Upload (&gt; 50 MB · Auto-Rollback on Error)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopySnippet(chunkedExample, 'chunked')}
+                            className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground"
+                          >
+                            {copiedSnippet === 'chunked' ? (
+                              <>
+                                <Check className="h-2.5 w-2.5 text-emerald-500" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-2.5 w-2.5" />
+                                Copy
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <pre className="rounded-md bg-[#0d1117] border border-white/10 p-2.5 text-[10px] font-mono text-purple-300 overflow-x-auto">
+                          {revealUploadUrl
+                            ? chunkedExample
+                            : maskTokenUrl(chunkedExample, uploadLink.token)}
                         </pre>
                       </div>
                     </div>
