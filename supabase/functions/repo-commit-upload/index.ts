@@ -33,16 +33,33 @@ const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'POST, PUT, DELETE, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Authorization, apikey, Content-Type, x-upload-token, x-commit-message, x-action, x-commit-hash, x-chunk-index, x-total-chunks, x-total-size',
+    'Authorization, apikey, Content-Type, x-upload-token, x-commit-message, x-action, x-commit-hash, x-chunk-index, x-total-chunks, x-total-size, x-parent-commit, x-upload-mode',
+  'Access-Control-Expose-Headers':
+    'X-AP-Upload-Status, X-AP-Commit-Hash, X-AP-Storage-Mode, X-AP-Archive-Size, X-AP-Chunk-Index, X-AP-Chunk-Count, X-AP-File-Count, X-AP-Added-Count, X-AP-Modified-Count, X-AP-Unchanged-Count, X-AP-Index-Path',
 };
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB Supabase Storage single-object quota
 const BUCKET = 'repo-storage';
 
-function jsonResponse(body: Record<string, unknown>, status = 200): Response {
+function sanitizeHeaderValue(val: unknown): string {
+  return String(val ?? '')
+    .replace(/[\r\n]/g, ' ')
+    .replace(/[^\x20-\x7E]/g, '')
+    .trim();
+}
+
+function jsonResponse(
+  body: Record<string, unknown>,
+  status = 200,
+  extraHeaders: Record<string, string> = {},
+): Response {
+  const safeExtra: Record<string, string> = {};
+  for (const [k, v] of Object.entries(extraHeaders)) {
+    safeExtra[k] = sanitizeHeaderValue(v);
+  }
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    headers: { ...corsHeaders, 'Content-Type': 'application/json', ...safeExtra },
   });
 }
 
@@ -130,6 +147,211 @@ async function cleanupCommitArtifacts(
   }
 }
 
+interface ParsedZipEntryMeta {
+  path: string;
+  sizeBytes: number;
+  crcHex: string;
+}
+
+/**
+ * Lightweight ZIP Central Directory parser (reads PK\x01\x02 headers from the tail of a ZIP
+ * without decompressing any file contents — safe for 100-300 MB archives in Deno).
+ */
+function parseZipCentralDirectory(bytes: Uint8Array): ParsedZipEntryMeta[] {
+  const results: ParsedZipEntryMeta[] = [];
+  if (bytes.length < 22) return results;
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const decoder = new TextDecoder();
+
+  for (let i = 0; i <= bytes.length - 46; i++) {
+    if (
+      bytes[i] === 0x50 &&
+      bytes[i + 1] === 0x4b &&
+      bytes[i + 2] === 0x01 &&
+      bytes[i + 3] === 0x02
+    ) {
+      const crc32 = view.getUint32(i + 16, true) >>> 0;
+      const uncompressedSize = view.getUint32(i + 24, true);
+      const nameLen = view.getUint16(i + 28, true);
+      const extraLen = view.getUint16(i + 30, true);
+      const commentLen = view.getUint16(i + 32, true);
+      const nameStart = i + 46;
+      const nameEnd = nameStart + nameLen;
+      if (nameEnd > bytes.length) break;
+
+      const rawName = decoder.decode(bytes.subarray(nameStart, nameEnd));
+      if (rawName && !rawName.endsWith('/')) {
+        results.push({
+          path: rawName,
+          sizeBytes: uncompressedSize,
+          crcHex: `crc32:${crc32.toString(16).padStart(8, '0')}`,
+        });
+      }
+      i = nameEnd + extraLen + commentLen - 1;
+    }
+  }
+  return results;
+}
+
+async function buildAndSaveEdgeFileIndex(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  supabase: any,
+  params: {
+    repoId: string;
+    commitHash: string;
+    parentCommitHash?: string | null;
+    storageMode: 'direct' | 'merged' | 'chunked';
+    chunkCount: number;
+    entries: ParsedZipEntryMeta[];
+  },
+) {
+  const { repoId, commitHash, parentCommitHash = null, storageMode, chunkCount, entries } = params;
+
+  const prevMap = new Map<string, { size_bytes: number; content_hash: string; origin_commit_hash: string }>();
+  let resolvedParent = parentCommitHash;
+  if (!resolvedParent) {
+    const { data: prevCommit } = await supabase
+      .from('commits')
+      .select('commit_hash')
+      .eq('repo_id', repoId)
+      .neq('commit_hash', commitHash)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (prevCommit?.commit_hash) resolvedParent = prevCommit.commit_hash;
+  }
+
+  if (resolvedParent) {
+    const { data: prevIdxBlob } = await supabase.storage
+      .from(BUCKET)
+      .download(`${repoId}/${resolvedParent}/file-index.json`);
+    if (prevIdxBlob) {
+      try {
+        const parsed = JSON.parse(await prevIdxBlob.text());
+        if (Array.isArray(parsed?.files)) {
+          for (const f of parsed.files) {
+            if (f?.path) prevMap.set(f.path, f);
+          }
+        }
+      } catch {
+        // ignore invalid legacy index
+      }
+    }
+  }
+
+  const { data: visRows } = await supabase
+    .from('file_visibility')
+    .select('path, is_public')
+    .eq('repo_id', repoId);
+  const visMap: Record<string, boolean> = {};
+  for (const r of visRows ?? []) {
+    visMap[r.path] = r.is_public;
+  }
+  const isPathPublic = (p: string) => {
+    const parts = p.split('/').filter(Boolean);
+    for (let i = 1; i < parts.length; i++) {
+      const anc = parts.slice(0, i).join('/');
+      if (anc in visMap && visMap[anc] === false) return false;
+    }
+    return p in visMap ? visMap[p] : true;
+  };
+
+  const ownSource = storageMode === 'chunked' ? 'chunk' : 'storage';
+  const ownPath =
+    storageMode === 'chunked'
+      ? `${repoId}/${commitHash}/chunks/part-{i}`
+      : `${repoId}/${commitHash}/source.zip`;
+
+  const folders = new Set<string>();
+  let totalSize = 0;
+  let added = 0;
+  let modified = 0;
+  let unchanged = 0;
+  let uploadBytes = 0;
+  let savedBytes = 0;
+
+  const indexFiles = entries.map((e) => {
+    const slash = e.path.lastIndexOf('/');
+    const fileName = slash >= 0 ? e.path.slice(slash + 1) : e.path;
+    const folderPath = slash >= 0 ? e.path.slice(0, slash) : '';
+    const parts = e.path.split('/');
+    for (let i = 1; i < parts.length; i++) folders.add(parts.slice(0, i).join('/'));
+
+    const prev = prevMap.get(e.path);
+    let status: 'added' | 'modified' | 'unchanged' = 'added';
+    let originHash = commitHash;
+    if (prev) {
+      if (prev.size_bytes === e.sizeBytes && prev.content_hash === e.crcHex) {
+        status = 'unchanged';
+        originHash = prev.origin_commit_hash || resolvedParent || commitHash;
+      } else {
+        status = 'modified';
+      }
+    }
+
+    totalSize += e.sizeBytes;
+    if (status === 'added') {
+      added++;
+      uploadBytes += e.sizeBytes;
+    } else if (status === 'modified') {
+      modified++;
+      uploadBytes += e.sizeBytes;
+    } else {
+      unchanged++;
+      savedBytes += e.sizeBytes;
+    }
+
+    return {
+      path: e.path,
+      file_name: fileName,
+      folder_path: folderPath,
+      size_bytes: e.sizeBytes,
+      status,
+      origin_commit_hash: originHash,
+      origin_commit_id: null,
+      content_hash: e.crcHex,
+      storage_source: status === 'unchanged' ? 'source_commit' : ownSource,
+      storage_path: status === 'unchanged' ? `${repoId}/${originHash}/source.zip` : ownPath,
+      visibility: isPathPublic(e.path) ? 'public' : 'private',
+    };
+  });
+
+  const summary = {
+    total_files: indexFiles.length,
+    total_folders: folders.size,
+    total_size_bytes: totalSize,
+    added_count: added,
+    modified_count: modified,
+    unchanged_count: unchanged,
+    upload_bytes: uploadBytes,
+    saved_bytes: savedBytes,
+  };
+
+  const fileIndex = {
+    version: 1,
+    repo_id: repoId,
+    commit_hash: commitHash,
+    commit_id: null,
+    parent_commit_hash: resolvedParent,
+    storage_mode: storageMode,
+    chunk_count: Math.max(1, chunkCount),
+    created_at: new Date().toISOString(),
+    summary,
+    files: indexFiles,
+  };
+
+  const indexPath = `${repoId}/${commitHash}/file-index.json`;
+  await supabase.storage
+    .from(BUCKET)
+    .upload(indexPath, new Blob([JSON.stringify(fileIndex)], { type: 'application/json' }), {
+      contentType: 'application/json',
+      upsert: true,
+    });
+
+  return { fileIndex, summary, parentCommitHash: resolvedParent, indexPath };
+}
+
 async function insertCommitRecord(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   supabase: any,
@@ -140,6 +362,8 @@ async function insertCommitRecord(
     archiveSize: number;
     chunkCount: number;
     storageMode: 'direct' | 'merged' | 'chunked';
+    fileIndexSummary?: Record<string, unknown> | null;
+    parentCommitHash?: string | null;
   },
 ) {
   let { data: commitRow, error: commitErr } = await supabase
@@ -151,6 +375,8 @@ async function insertCommitRecord(
       archive_size: params.archiveSize,
       chunk_count: params.chunkCount,
       storage_mode: params.storageMode,
+      ...(params.fileIndexSummary ? { file_index_summary: params.fileIndexSummary } : {}),
+      ...(params.parentCommitHash ? { parent_commit_hash: params.parentCommitHash } : {}),
     })
     .select('id, commit_hash, message, created_at')
     .single();
@@ -292,12 +518,19 @@ Deno.serve(async (req: Request) => {
       }
       const totalHint = Number(qTotalChunks ?? parsedJsonBody?.total_chunks ?? 0) || 0;
       await cleanupCommitArtifacts(supabase, repoId, targetHash, totalHint);
-      return jsonResponse({
-        success: true,
-        mode: 'abort',
-        commit_hash: targetHash,
-        message: 'Partial upload artifacts cleaned up.',
-      });
+      return jsonResponse(
+        {
+          success: true,
+          mode: 'abort',
+          commit_hash: targetHash,
+          message: 'Partial upload artifacts cleaned up.',
+        },
+        200,
+        {
+          'X-AP-Upload-Status': 'aborted',
+          'X-AP-Commit-Hash': targetHash,
+        },
+      );
     }
 
     // ── Mode B1: Upload single chunk (does NOT create commit row) ────────────
@@ -400,6 +633,13 @@ Deno.serve(async (req: Request) => {
           storage_path: chunkPath,
         },
         200,
+        {
+          'X-AP-Upload-Status': 'chunk-received',
+          'X-AP-Commit-Hash': commitHash,
+          'X-AP-Chunk-Index': String(chunkIndex),
+          'X-AP-Chunk-Count': String(totalChunks),
+          'X-AP-Archive-Size': String(chunkBytes.byteLength),
+        },
       );
     }
 
@@ -578,7 +818,39 @@ Deno.serve(async (req: Request) => {
         await supabase.storage.from(BUCKET).remove(chunkPaths);
       }
 
-      // 3. Insert commit row ONLY after storage is 100% verified
+      // 2b. Extract lightweight File Index from Central Directory (tail of last chunk, <= 128 KB)
+      const parentCommitHint = normalizeCommitHash(
+        url.searchParams.get('parent_commit') ??
+          req.headers.get('x-parent-commit') ??
+          (typeof parsedJsonBody?.parent_commit_hash === 'string' ? parsedJsonBody.parent_commit_hash : ''),
+      ) || null;
+      let parsedEntries: ParsedZipEntryMeta[] = [];
+      try {
+        const lastChunkUrl = `${supabaseUrl}/storage/v1/object/${BUCKET}/${repoId}/${commitHash}/chunks/part-${totalChunks - 1}`;
+        const tailRes = await fetch(lastChunkUrl, {
+          headers: {
+            Authorization: `Bearer ${supabaseServiceKey}`,
+            apikey: supabaseServiceKey,
+            Range: 'bytes=-131072',
+          },
+        });
+        if (tailRes.ok) {
+          parsedEntries = parseZipCentralDirectory(new Uint8Array(await tailRes.arrayBuffer()));
+        }
+      } catch {
+        // non-fatal — index can still be saved with empty/minimal entries
+      }
+
+      const indexMeta = await buildAndSaveEdgeFileIndex(supabase, {
+        repoId,
+        commitHash,
+        parentCommitHash: parentCommitHint,
+        storageMode: finalStorageMode,
+        chunkCount: totalChunks,
+        entries: parsedEntries,
+      });
+
+      // 3. Insert commit row ONLY after storage + file-index.json are 100% verified
       const { commitRow, commitErr } = await insertCommitRecord(supabase, {
         repoId,
         commitHash,
@@ -586,6 +858,8 @@ Deno.serve(async (req: Request) => {
         archiveSize: computedTotalSize,
         chunkCount: totalChunks,
         storageMode: finalStorageMode,
+        fileIndexSummary: indexMeta.summary as unknown as Record<string, unknown>,
+        parentCommitHash: indexMeta.parentCommitHash,
       });
 
       if (commitErr) {
@@ -609,8 +883,22 @@ Deno.serve(async (req: Request) => {
           archive_size: computedTotalSize,
           chunk_count: totalChunks,
           storage_path: finalStoragePath,
+          file_index_path: indexMeta.indexPath,
+          file_index_summary: indexMeta.summary,
         },
         201,
+        {
+          'X-AP-Upload-Status': 'committed',
+          'X-AP-Commit-Hash': commitHash,
+          'X-AP-Storage-Mode': finalStorageMode,
+          'X-AP-Archive-Size': String(computedTotalSize),
+          'X-AP-Chunk-Count': String(totalChunks),
+          'X-AP-File-Count': String(indexMeta.summary.total_files),
+          'X-AP-Added-Count': String(indexMeta.summary.added_count),
+          'X-AP-Modified-Count': String(indexMeta.summary.modified_count),
+          'X-AP-Unchanged-Count': String(indexMeta.summary.unchanged_count),
+          'X-AP-Index-Path': indexMeta.indexPath,
+        },
       );
     }
 
@@ -756,6 +1044,22 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: `Storage upload failed: ${uploadErr.message}` }, 500);
     }
 
+    // 6b. Build & save File Index from ZIP Central Directory
+    const parentCommitHint = normalizeCommitHash(
+      url.searchParams.get('parent_commit') ??
+        req.headers.get('x-parent-commit') ??
+        (typeof parsedJsonBody?.parent_commit_hash === 'string' ? parsedJsonBody.parent_commit_hash : ''),
+    ) || null;
+    const singleEntries = parseZipCentralDirectory(zipBytes);
+    const singleIndexMeta = await buildAndSaveEdgeFileIndex(supabase, {
+      repoId,
+      commitHash,
+      parentCommitHash: parentCommitHint,
+      storageMode: 'direct',
+      chunkCount: 1,
+      entries: singleEntries,
+    });
+
     // 7. Insert commit record into commits table (with safe fallback if optional columns don't exist yet)
     const { commitRow, commitErr } = await insertCommitRecord(supabase, {
       repoId,
@@ -764,6 +1068,8 @@ Deno.serve(async (req: Request) => {
       archiveSize: zipBytes.byteLength,
       chunkCount: 1,
       storageMode: 'direct',
+      fileIndexSummary: singleIndexMeta.summary as unknown as Record<string, unknown>,
+      parentCommitHash: singleIndexMeta.parentCommitHash,
     });
 
     if (commitErr) {
@@ -787,8 +1093,22 @@ Deno.serve(async (req: Request) => {
         commit: commitRow,
         archive_size: zipBytes.byteLength,
         storage_path: storagePath,
+        file_index_path: singleIndexMeta.indexPath,
+        file_index_summary: singleIndexMeta.summary,
       },
       201,
+      {
+        'X-AP-Upload-Status': 'committed',
+        'X-AP-Commit-Hash': commitHash,
+        'X-AP-Storage-Mode': 'direct',
+        'X-AP-Archive-Size': String(zipBytes.byteLength),
+        'X-AP-Chunk-Count': '1',
+        'X-AP-File-Count': String(singleIndexMeta.summary.total_files),
+        'X-AP-Added-Count': String(singleIndexMeta.summary.added_count),
+        'X-AP-Modified-Count': String(singleIndexMeta.summary.modified_count),
+        'X-AP-Unchanged-Count': String(singleIndexMeta.summary.unchanged_count),
+        'X-AP-Index-Path': singleIndexMeta.indexPath,
+      },
     );
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);

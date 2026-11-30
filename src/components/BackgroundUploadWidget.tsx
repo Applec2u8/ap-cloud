@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { useUpload } from '../context/UploadContext';
 import { Progress } from '@/components/ui/progress';
@@ -7,9 +7,47 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
+const AUTO_DISMISS_SECONDS = 30;
+
 const BackgroundUploadWidget: React.FC = () => {
   const { task, isActive, cancelUpload, dismissTask } = useUpload();
   const [minimized, setMinimized] = useState(false);
+  const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
+
+  const shouldAutoDismiss =
+    !!task && !isActive && (task.status === 'completed' || task.status === 'cancelled');
+
+  useEffect(() => {
+    if (!shouldAutoDismiss || !task) {
+      return;
+    }
+
+    const computeRemaining = () => {
+      const elapsedSec = Math.floor((Date.now() - task.updatedAt) / 1000);
+      return Math.max(0, AUTO_DISMISS_SECONDS - elapsedSec);
+    };
+
+    const initial = computeRemaining();
+    if (initial <= 0) {
+      dismissTask();
+      return;
+    }
+
+    const initTimer = setTimeout(() => setSecondsLeft(initial), 0);
+    const interval = setInterval(() => {
+      const remaining = computeRemaining();
+      setSecondsLeft(remaining);
+      if (remaining <= 0) {
+        clearInterval(interval);
+        dismissTask();
+      }
+    }, 1000);
+
+    return () => {
+      clearTimeout(initTimer);
+      clearInterval(interval);
+    };
+  }, [shouldAutoDismiss, task, dismissTask]);
 
   if (!task) return null;
 
@@ -45,6 +83,14 @@ const BackgroundUploadWidget: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {shouldAutoDismiss && secondsLeft !== null && (
+            <span
+              className="text-[10px] font-mono text-muted-foreground/80 px-1.5 py-0.5 rounded bg-muted/50"
+              title="Auto-closing"
+            >
+              {secondsLeft}s
+            </span>
+          )}
           <button
             type="button"
             onClick={() => setMinimized((m) => !m)}

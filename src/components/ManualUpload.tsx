@@ -1,10 +1,18 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 import {
-  Upload, X, CheckCircle, Loader2, FolderArchive, FileText, HelpCircle, GitCommit, MessageSquare, Copy, Check
+  Upload, X, CheckCircle, Loader2, FolderArchive, FileText, HelpCircle, GitCommit, MessageSquare, Copy, Check, Plus, Pencil, ChevronDown
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
 import { useUpload } from '../context/UploadContext';
+import { useRepo } from '../context/RepoContext';
+import { useFileVisibility } from '../hooks/useFileVisibility';
+import {
+  compareFilesWithIndex,
+  fetchCommitFileIndex,
+  synthesizeLegacyFileIndex,
+  type FileIndexDiffResult,
+} from '../lib/fileIndex';
 import {
   analyzeUploadFiles,
   formatBytesToMb,
@@ -133,40 +141,46 @@ const HelpModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 const CommitMessageModal: React.FC<{
   fileCount: number;
   analysis: UploadFilesAnalysis | null;
+  indexDiff: FileIndexDiffResult | null;
   prepProgress: ArchivePrepareProgress | null;
   preview: PreparedUploadArchive | null;
   isPreviewing: boolean;
   previewError: string | null;
-  onConfirm: (message: string) => void;
+  initialMessage: string;
+  onConfirm: (message: string, forceFullUpload: boolean) => void;
   onCancel: () => void;
 }> = ({
   fileCount,
   analysis,
+  indexDiff,
   prepProgress,
   preview,
   isPreviewing,
   previewError,
+  initialMessage,
   onConfirm,
   onCancel,
 }) => {
-  const [message, setMessage] = useState('Manual web upload');
+  const [message, setMessage] = useState(initialMessage);
+  const [forceFullUpload, setForceFullUpload] = useState(false);
+  const [showDiffFiles, setShowDiffFiles] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const canConfirm = !isPreviewing && !previewError && !!preview && !isSubmitting;
 
   const triggerConfirm = () => {
     if (!canConfirm) return;
     setIsSubmitting(true);
-    onConfirm(message.trim() || 'Manual web upload');
+    onConfirm(message.trim() || initialMessage, forceFullUpload);
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
-      <div className="relative w-full max-w-md rounded-2xl border border-border/60 bg-card shadow-2xl overflow-hidden">
-        <div className="flex items-center gap-2 px-5 py-4 border-b border-border/60 bg-muted/40">
+      <div className="relative w-full max-w-lg rounded-2xl border border-border/60 bg-card shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+        <div className="flex items-center gap-2 px-5 py-4 border-b border-border/60 bg-muted/40 shrink-0">
           <GitCommit className="h-4 w-4 text-green-400" />
           <span className="font-semibold text-sm">Commit Details</span>
         </div>
-        <div className="p-5 flex flex-col gap-4">
+        <div className="p-5 flex flex-col gap-4 overflow-y-auto">
           <p className="text-sm text-muted-foreground">
             Selected <strong className="text-foreground">{fileCount} files</strong>
             {analysis ? (
@@ -269,6 +283,116 @@ const CommitMessageModal: React.FC<{
             ) : null}
           </div>
 
+          {/* Index Comparison Summary (before commit creation) */}
+          {indexDiff && (
+            <div className="rounded-xl border border-border/60 bg-muted/20 p-3.5 text-xs flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-foreground">
+                  File Index Comparison
+                  {indexDiff.parentCommitHash ? (
+                    <span className="ml-1.5 font-mono text-[10px] text-blue-400">
+                      vs {indexDiff.parentCommitHash.slice(0, 7)}
+                    </span>
+                  ) : (
+                    <span className="ml-1.5 text-[10px] text-muted-foreground">(Initial commit)</span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowDiffFiles((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] text-blue-400 hover:underline"
+                >
+                  <span>{showDiffFiles ? 'Hide files' : 'Inspect files'}</span>
+                  <ChevronDown className={`h-3 w-3 transition-transform ${showDiffFiles ? 'rotate-180' : ''}`} />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5 text-center">
+                <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2 py-1.5">
+                  <div className="text-[10px] text-emerald-400 font-semibold flex items-center justify-center gap-1">
+                    <Plus className="h-2.5 w-2.5" /> Added
+                  </div>
+                  <div className="font-mono font-bold text-foreground mt-0.5">
+                    {indexDiff.addedFiles.length}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-2 py-1.5">
+                  <div className="text-[10px] text-amber-400 font-semibold flex items-center justify-center gap-1">
+                    <Pencil className="h-2.5 w-2.5" /> Modified
+                  </div>
+                  <div className="font-mono font-bold text-foreground mt-0.5">
+                    {indexDiff.modifiedFiles.length}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-blue-500/25 bg-blue-500/10 px-2 py-1.5">
+                  <div className="text-[10px] text-blue-400 font-semibold">Unchanged</div>
+                  <div className="font-mono font-bold text-foreground mt-0.5">
+                    {indexDiff.unchangedFiles.length}
+                  </div>
+                </div>
+              </div>
+
+              {indexDiff.hasPreviousIndex && (
+                <div className="flex items-center justify-between text-[11px] text-muted-foreground pt-0.5">
+                  <span>
+                    Changed delta:{' '}
+                    <strong className="font-mono text-foreground">
+                      {forceFullUpload
+                        ? formatBytesToMb(indexDiff.totalProjectBytes)
+                        : formatBytesToMb(indexDiff.uploadBytes)}
+                    </strong>{' '}
+                    / {formatBytesToMb(indexDiff.totalProjectBytes)}
+                  </span>
+                  {!forceFullUpload && indexDiff.savedBytes > 0 && (
+                    <span className="font-mono text-emerald-400 font-semibold">
+                      Saved {formatBytesToMb(indexDiff.savedBytes)}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {showDiffFiles && (
+                <div className="max-h-36 overflow-y-auto rounded-lg border border-border/50 bg-background/60 p-2 space-y-1 font-mono text-[10px]">
+                  {indexDiff.addedFiles.map((f) => (
+                    <div key={`add-${f.path}`} className="flex items-center justify-between gap-2 text-emerald-400">
+                      <span className="truncate">+ {f.path}</span>
+                      <span className="shrink-0">{formatBytesToMb(f.sizeBytes)}</span>
+                    </div>
+                  ))}
+                  {indexDiff.modifiedFiles.map((f) => (
+                    <div key={`mod-${f.path}`} className="flex items-center justify-between gap-2 text-amber-400">
+                      <span className="truncate">~ {f.path}</span>
+                      <span className="shrink-0">{formatBytesToMb(f.sizeBytes)}</span>
+                    </div>
+                  ))}
+                  {indexDiff.unchangedFiles.slice(0, 25).map((f) => (
+                    <div key={`unc-${f.path}`} className="flex items-center justify-between gap-2 text-muted-foreground">
+                      <span className="truncate">= {f.path} (from {f.originCommitHash?.slice(0, 7)})</span>
+                      <span className="shrink-0">{formatBytesToMb(f.sizeBytes)}</span>
+                    </div>
+                  ))}
+                  {indexDiff.unchangedFiles.length > 25 && (
+                    <div className="text-muted-foreground/70 pt-0.5">
+                      +{indexDiff.unchangedFiles.length - 25} more unchanged files inherited
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {indexDiff.hasPreviousIndex && indexDiff.unchangedFiles.length > 0 && (
+                <label className="flex items-center gap-2 text-[11px] text-muted-foreground cursor-pointer select-none pt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={forceFullUpload}
+                    onChange={(e) => setForceFullUpload(e.target.checked)}
+                    className="rounded border-border"
+                  />
+                  <span>Force Full Upload (re-index all files as fresh in this commit)</span>
+                </label>
+              )}
+            </div>
+          )}
+
           <div>
             <label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-1.5 block">
               Commit Message
@@ -308,11 +432,14 @@ const CommitMessageModal: React.FC<{
 // ── Main ManualUpload Component ───────────────────────────────────────────────
 const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSuccess }) => {
   const { task, isActive, startFolderUpload, cancelUpload, dismissTask } = useUpload();
+  const { repoInfo, commits, activeCommit, files: repoFiles } = useRepo();
+  const { visibilityMap } = useFileVisibility(repoInfo?.id);
   const [isDragging, setIsDragging] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [showHelp, setShowHelp] = useState(false);
   const [pendingFiles, setPendingFiles] = useState<{ path: string; file: File }[] | null>(null);
   const [pendingAnalysis, setPendingAnalysis] = useState<UploadFilesAnalysis | null>(null);
+  const [pendingDiff, setPendingDiff] = useState<FileIndexDiffResult | null>(null);
   const [prepProgress, setPrepProgress] = useState<ArchivePrepareProgress | null>(null);
   const [pendingPreview, setPendingPreview] = useState<PreparedUploadArchive | null>(null);
   const [isPreviewing, setIsPreviewing] = useState(false);
@@ -349,10 +476,21 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
     files: { path: string; file: File }[],
     commitMessage: string,
     preparedArchive?: PreparedUploadArchive,
+    indexDiff?: FileIndexDiffResult | null,
+    forceFullUpload = false,
   ) => {
     setLocalError(null);
     try {
-      await startFolderUpload({ owner, repoName, files, commitMessage, preparedArchive });
+      await startFolderUpload({
+        owner,
+        repoName,
+        files,
+        commitMessage,
+        preparedArchive,
+        indexDiff,
+        forceFullUpload,
+        visibilityMap,
+      });
     } catch (err: unknown) {
       setLocalError(err instanceof Error ? err.message : 'Failed to start upload.');
     }
@@ -366,6 +504,7 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
     const seq = ++previewSeqRef.current;
     setPendingFiles(files);
     setPendingAnalysis(null);
+    setPendingDiff(null);
     setPrepProgress(null);
     setPendingPreview(null);
     setPreviewError(null);
@@ -388,7 +527,32 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
           return;
         }
 
-        // Step 2: Compress in dedicated Web Worker with live progress & cancel support
+        // Step 2: Compare against latest commit File Index (with legacy fallback)
+        let prevIndex = null;
+        const headCommit = commits[0] ?? null;
+        if (repoInfo && headCommit) {
+          prevIndex = await fetchCommitFileIndex(repoInfo.id, headCommit.commit_hash);
+          if (!prevIndex && activeCommit?.id === headCommit.id && repoFiles.length > 0) {
+            prevIndex = await synthesizeLegacyFileIndex({
+              repoId: repoInfo.id,
+              commit: headCommit,
+              files: repoFiles,
+              visibilityMap,
+              computeHashes: true,
+            });
+          }
+        }
+        if (controller.signal.aborted || previewSeqRef.current !== seq) return;
+
+        const diff = await compareFilesWithIndex({
+          localFiles: analysis.validFiles,
+          prevIndex,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || previewSeqRef.current !== seq) return;
+        setPendingDiff(diff);
+
+        // Step 3: Compress in dedicated Web Worker with live progress & cancel support
         const res = await prepareUploadArchive(files, {
           analysis,
           signal: controller.signal,
@@ -409,7 +573,7 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
         }
       }
     })();
-  }, []);
+  }, [repoInfo, commits, activeCommit, repoFiles, visibilityMap]);
 
   const collectFiles = async (items: DataTransferItemList): Promise<{ path: string; file: File }[]> => {
     const files: { path: string; file: File }[] = [];
@@ -473,13 +637,15 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
     openPreviewModal(files);
   };
 
-  const handleCommitConfirm = async (message: string) => {
+  const handleCommitConfirm = async (message: string, forceFullUpload: boolean) => {
     previewAbortRef.current = null;
     setShowCommitModal(false);
     const filesToUpload = pendingFiles;
     const prepared = pendingPreview ?? undefined;
+    const diff = pendingDiff;
     setPendingFiles(null);
     setPendingAnalysis(null);
+    setPendingDiff(null);
     setPrepProgress(null);
     setPendingPreview(null);
     setPreviewError(null);
@@ -494,7 +660,7 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
       }
     });
 
-    await startUpload(prepared ? [] : (filesToUpload ?? []), message, prepared);
+    await startUpload(prepared ? [] : (filesToUpload ?? []), message, prepared, diff, forceFullUpload);
   };
 
   const handleCommitCancel = () => {
@@ -505,6 +671,7 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
     setIsPreviewing(false);
     setPendingFiles(null);
     setPendingAnalysis(null);
+    setPendingDiff(null);
     setPrepProgress(null);
     setPendingPreview(null);
     setPreviewError(null);
@@ -517,29 +684,32 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
         <CommitMessageModal
           fileCount={pendingFiles.length}
           analysis={pendingAnalysis}
+          indexDiff={pendingDiff}
           prepProgress={prepProgress}
           preview={pendingPreview}
           isPreviewing={isPreviewing}
           previewError={previewError}
+          initialMessage={`New upload via web #${commits.length + 1}`}
           onConfirm={handleCommitConfirm}
           onCancel={handleCommitCancel}
         />
       )}
 
-      <div className="mb-8 rounded-xl border border-border/60 bg-card overflow-hidden shadow-sm">
-        <div className="bg-muted/40 px-5 py-3.5 border-b border-border/60 flex items-center gap-2.5">
-          <Upload className="h-4 w-4 text-muted-foreground" />
-          <span className="font-semibold text-sm">Manual Web Upload</span>
-          <span className="text-muted-foreground text-xs">— upload project files directly</span>
+      <div className="rounded-xl border border-border/60 bg-card overflow-hidden shadow-sm">
+        <div className="bg-muted/40 px-3.5 sm:px-5 py-2.5 sm:py-3.5 border-b border-border/60 flex items-center gap-2 sm:gap-2.5">
+          <Upload className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-muted-foreground shrink-0" />
+          <span className="font-semibold text-xs sm:text-sm whitespace-nowrap shrink-0">Manual Web Upload</span>
+          <span className="hidden sm:inline text-muted-foreground text-xs truncate">— upload project files directly</span>
           <button
+            type="button"
             onClick={() => setShowHelp(true)}
-            className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors rounded-md px-2 py-1 hover:bg-muted"
+            className="ml-auto flex items-center gap-1 sm:gap-1.5 text-[11px] sm:text-xs text-muted-foreground hover:text-foreground transition-colors rounded-md px-2 py-1 hover:bg-muted whitespace-nowrap shrink-0"
           >
-            <HelpCircle className="h-3.5 w-3.5" /> ap-cloud.json help
+            <HelpCircle className="h-3 w-3 sm:h-3.5 sm:w-3.5 shrink-0" /> ap-cloud.json help
           </button>
         </div>
 
-        <div className="p-5 flex flex-col gap-5">
+        <div className="p-3.5 sm:p-5 flex flex-col gap-3.5 sm:gap-4">
           {success ? (
             <div className="rounded-lg border border-green-500/20 bg-green-500/10 p-6 text-center">
               <CheckCircle className="mx-auto h-12 w-12 text-green-500 mb-3" />
@@ -560,7 +730,7 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
                 onDragOver={onDragOver}
                 onDragLeave={onDragLeave}
                 onDrop={onDrop}
-                className={`relative flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-10 text-center transition-all duration-200
+                className={`relative flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-5 sm:p-10 text-center transition-all duration-200
                   ${isDragging ? 'border-blue-500 bg-blue-500/5 scale-[1.01]' : 'border-border/60 hover:border-muted-foreground/50 hover:bg-muted/20'}
                   ${uploading ? 'cursor-default' : 'cursor-pointer'}`}
                 onClick={() => !uploading && !isActive && fileInputRef.current?.click()}
@@ -575,16 +745,16 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
                   multiple
                   onChange={handleFileInput}
                 />
-                <div className={`mb-4 rounded-full p-4 transition-colors ${isDragging ? 'bg-blue-500/15' : 'bg-muted'}`}>
-                  <FolderArchive className={`h-9 w-9 transition-colors ${isDragging ? 'text-blue-400' : 'text-muted-foreground'}`} />
+                <div className={`mb-3 sm:mb-4 rounded-full p-3 sm:p-4 transition-colors ${isDragging ? 'bg-blue-500/15' : 'bg-muted'}`}>
+                  <FolderArchive className={`h-7 w-7 sm:h-9 sm:w-9 transition-colors ${isDragging ? 'text-blue-400' : 'text-muted-foreground'}`} />
                 </div>
-                <h3 className="mb-1.5 text-lg font-semibold">
+                <h3 className="mb-1 sm:mb-1.5 text-sm sm:text-lg font-semibold">
                   {isDragging ? 'Drop to upload' : 'Click or drag folder to upload'}
                 </h3>
-                <p className="text-sm text-muted-foreground max-w-sm mx-auto">
-                  Automatically skips <code className="bg-muted px-1 py-0.5 rounded text-xs">node_modules</code>,{' '}
-                  <code className="bg-muted px-1 py-0.5 rounded text-xs">dist</code>, and files specified in your{' '}
-                  <code className="bg-muted px-1 py-0.5 rounded text-xs">ap-cloud.json</code>
+                <p className="text-xs sm:text-sm text-muted-foreground max-w-sm mx-auto leading-relaxed">
+                  Automatically skips <code className="bg-muted px-1 py-0.5 rounded text-[11px] sm:text-xs">node_modules</code>,{' '}
+                  <code className="bg-muted px-1 py-0.5 rounded text-[11px] sm:text-xs">dist</code>, and{' '}
+                  <code className="bg-muted px-1 py-0.5 rounded text-[11px] sm:text-xs">ap-cloud.json</code> rules
                 </p>
 
                 {uploading && (
@@ -617,11 +787,11 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
                 </div>
               )}
 
-              <div className="rounded-lg border border-blue-500/15 bg-blue-500/5 px-4 py-3 flex gap-3 items-start">
-                <FileText className="h-4 w-4 text-blue-400 flex-shrink-0 mt-0.5" />
-                <p className="text-xs text-muted-foreground leading-relaxed">
-                  Archives up to 40 MB are uploaded directly in one request; larger archives (&gt; 40 MB) are split proportionally into chunks under the 50 MB single-object quota. Single files over 50 MB are blocked before upload.
-                  Click <button onClick={() => setShowHelp(true)} className="text-blue-400 underline underline-offset-2">ap-cloud.json help</button> to learn about custom ignore rules.
+              <div className="rounded-lg border border-blue-500/15 bg-blue-500/5 px-3 py-2.5 sm:px-4 sm:py-3 flex gap-2.5 sm:gap-3 items-start">
+                <FileText className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-blue-400 flex-shrink-0 mt-0.5" />
+                <p className="text-[11px] sm:text-xs text-muted-foreground leading-relaxed">
+                  Archives up to 40 MB upload directly in one request; larger archives (&gt; 40 MB) split proportionally into chunks under the 50 MB quota. Single files over 50 MB are blocked.{' '}
+                  <button type="button" onClick={() => setShowHelp(true)} className="text-blue-400 underline underline-offset-2">ap-cloud.json help</button>
                 </p>
               </div>
             </>

@@ -72,12 +72,12 @@ const QuickSetup: React.FC<QuickSetupProps> = ({ owner, repoName }) => {
   };
 
   return (
-    <div className="mb-8 rounded-xl border border-border/60 bg-card overflow-hidden shadow-sm">
+    <div className="rounded-xl border border-border/60 bg-card overflow-hidden shadow-sm">
       {/* Header */}
-      <div className="bg-muted/40 px-5 py-3.5 border-b border-border/60 flex items-center gap-2.5">
-        <Terminal className="h-4 w-4 text-muted-foreground" />
-        <span className="font-semibold text-sm">Quick setup</span>
-        <span className="text-muted-foreground text-xs">— get started with the ap-cloud CLI</span>
+      <div className="bg-muted/40 px-3.5 sm:px-5 py-2.5 sm:py-3.5 border-b border-border/60 flex items-center gap-2 sm:gap-2.5">
+        <Terminal className="h-4 w-4 text-muted-foreground shrink-0" />
+        <span className="font-semibold text-xs sm:text-sm whitespace-nowrap">Quick setup</span>
+        <span className="hidden sm:inline text-muted-foreground text-xs truncate">— get started with the ap-cloud CLI</span>
       </div>
 
       <div className="p-5 flex flex-col gap-5">

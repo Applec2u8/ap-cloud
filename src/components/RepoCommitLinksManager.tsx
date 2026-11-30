@@ -76,6 +76,7 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
   const [revealUploadUrl, setRevealUploadUrl] = useState(false);
   const [showDownloadUsage, setShowDownloadUsage] = useState(false);
   const [showUsage, setShowUsage] = useState(false);
+  const [showHeadersRef, setShowHeadersRef] = useState(false);
   const [alert, setAlert] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
 
   const showAlert = (type: 'success' | 'error', msg: string) => {
@@ -703,6 +704,50 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
                   )}
                 </div>
               </>
+            )}
+          </div>
+
+          {/* ── Card 3: HTTP Headers Reference (Direct Upload & Direct Download) ── */}
+          <div className="rounded-xl border border-border/60 bg-card overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setShowHeadersRef((v) => !v)}
+              className="flex w-full items-center justify-between px-4 py-3 text-xs font-semibold text-muted-foreground hover:text-foreground hover:bg-muted/30 transition"
+            >
+              <span className="flex items-center gap-2">
+                <Terminal className="h-3.5 w-3.5 text-blue-400" />
+                HTTP Headers Reference (Direct Upload &amp; Direct Download)
+              </span>
+              <ChevronDown
+                className={cn('h-3.5 w-3.5 transition-transform', showHeadersRef && 'rotate-180')}
+              />
+            </button>
+
+            {showHeadersRef && (
+              <div className="border-t border-border/40 px-4 py-3 space-y-3 text-[11px] bg-muted/10">
+                <div>
+                  <p className="font-semibold text-foreground mb-1">
+                    Direct Upload Request Headers (<code className="font-mono text-purple-400">repo-commit-upload</code>)
+                  </p>
+                  <div className="rounded-md border border-border/50 bg-[#0d1117] p-2.5 font-mono text-[10px] text-slate-300 space-y-0.5 overflow-x-auto">
+                    <div>x-upload-token: &lt;apul_...&gt; | x-commit-message: &lt;ascii&gt; | x-commit-hash: &lt;7-40 hex&gt;</div>
+                    <div>x-action: chunk | finalize | abort · x-chunk-index: 0..N-1 · x-total-chunks: N · x-total-size: bytes</div>
+                    <div>x-parent-commit: &lt;hash&gt; (optional parent for File Index diff) · x-upload-mode: incremental | full</div>
+                  </div>
+                </div>
+
+                <div>
+                  <p className="font-semibold text-foreground mb-1">
+                    Direct Upload &amp; Direct Download Response Headers
+                  </p>
+                  <div className="rounded-md border border-border/50 bg-[#0d1117] p-2.5 font-mono text-[10px] text-emerald-300 space-y-0.5 overflow-x-auto">
+                    <div>X-AP-Upload-Status: chunk-received | committed | aborted · X-AP-Commit-Hash / X-Commit-Hash</div>
+                    <div>X-AP-Storage-Mode: direct | merged | chunked | legacy · X-AP-Chunk-Count · X-AP-Archive-Size</div>
+                    <div>X-AP-File-Count · X-AP-Added-Count · X-AP-Modified-Count · X-AP-Unchanged-Count · X-AP-Index-Path</div>
+                    <div>X-AP-Private-Filtered: true | false · X-AP-Has-Index: true | false · X-AP-Action: restore · X-AP-Commit-Count</div>
+                  </div>
+                </div>
+              </div>
             )}
           </div>
         </div>

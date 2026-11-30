@@ -18,7 +18,16 @@ const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type, x-download-token, x-action',
+  'Access-Control-Expose-Headers':
+    'Content-Disposition, Content-Length, X-Commit-Hash, X-AP-Commit-Hash, X-AP-Storage-Mode, X-AP-Chunk-Count, X-AP-Archive-Size, X-AP-File-Count, X-AP-Added-Count, X-AP-Modified-Count, X-AP-Unchanged-Count, X-AP-Private-Filtered, X-AP-Has-Index, X-AP-Action, X-AP-Commit-Count',
 };
+
+function sanitizeHeaderValue(val: unknown): string {
+  return String(val ?? '')
+    .replace(/[\r\n]/g, ' ')
+    .replace(/[^\x20-\x7E]/g, '')
+    .trim();
+}
 
 type VisibilityMap = Record<string, boolean>;
 
@@ -41,10 +50,18 @@ function getEffectiveVisibility(path: string, visibilityMap: VisibilityMap): boo
   return true;
 }
 
-function jsonResponse(body: Record<string, unknown>, status = 200): Response {
+function jsonResponse(
+  body: Record<string, unknown>,
+  status = 200,
+  extraHeaders: Record<string, string> = {},
+): Response {
+  const safeExtra: Record<string, string> = {};
+  for (const [k, v] of Object.entries(extraHeaders)) {
+    safeExtra[k] = sanitizeHeaderValue(v);
+  }
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    headers: { ...corsHeaders, 'Content-Type': 'application/json', ...safeExtra },
   });
 }
 
@@ -183,14 +200,21 @@ Deno.serve(async (req: Request) => {
         download_url: `${baseDownloadUrl}&commit=${encodeURIComponent(c.commit_hash)}`,
       }));
 
-      return jsonResponse({
-        mode: 'restore',
-        repository_id: repo.id,
-        repository_name: repo.name,
-        visibility: repo.visibility,
-        total_commits: list.length,
-        commits: list,
-      });
+      return jsonResponse(
+        {
+          mode: 'restore',
+          repository_id: repo.id,
+          repository_name: repo.name,
+          visibility: repo.visibility,
+          total_commits: list.length,
+          commits: list,
+        },
+        200,
+        {
+          'X-AP-Action': 'restore',
+          'X-AP-Commit-Count': String(list.length),
+        },
+      );
     }
 
     // ── Mode 1: Direct Download (existing default behavior) ───────────────────
@@ -382,19 +406,67 @@ Deno.serve(async (req: Request) => {
     const safeRepoName = repo.name.replace(/[^a-zA-Z0-9._-]/g, '_');
     const shortHash = commitRow.commit_hash.slice(0, 7);
 
+    // Optional: read file-index.json metadata for rich response headers (non-blocking fallback for legacy commits)
+    let indexStorageMode = chunkedStream ? 'chunked' : 'direct';
+    let indexChunkCount = chunkedStream ? '2+' : '1';
+    let indexFileCount = '';
+    let indexAddedCount = '';
+    let indexModifiedCount = '';
+    let indexUnchangedCount = '';
+    let hasIndex = false;
+
+    try {
+      const { data: idxBlob } = await supabase.storage
+        .from('repo-storage')
+        .download(`${repoId}/${commitRow.commit_hash}/file-index.json`);
+      if (idxBlob) {
+        const parsedIdx = JSON.parse(await idxBlob.text()) as {
+          storage_mode?: string;
+          chunk_count?: number;
+          summary?: {
+            total_files?: number;
+            added_count?: number;
+            modified_count?: number;
+            unchanged_count?: number;
+          };
+        };
+        hasIndex = true;
+        if (parsedIdx.storage_mode) indexStorageMode = parsedIdx.storage_mode;
+        if (typeof parsedIdx.chunk_count === 'number') indexChunkCount = String(parsedIdx.chunk_count);
+        if (typeof parsedIdx.summary?.total_files === 'number') indexFileCount = String(parsedIdx.summary.total_files);
+        if (typeof parsedIdx.summary?.added_count === 'number') indexAddedCount = String(parsedIdx.summary.added_count);
+        if (typeof parsedIdx.summary?.modified_count === 'number') indexModifiedCount = String(parsedIdx.summary.modified_count);
+        if (typeof parsedIdx.summary?.unchanged_count === 'number') indexUnchangedCount = String(parsedIdx.summary.unchanged_count);
+      }
+    } catch {
+      // Legacy commit without file-index.json — proceed seamlessly
+    }
+
     const responseBody = chunkedStream ? chunkedStream.body : outputBytes!;
     const contentLength = chunkedStream ? chunkedStream.totalSize : outputBytes!.byteLength;
 
+    const responseHeaders: Record<string, string> = {
+      ...corsHeaders,
+      'Content-Type': 'application/zip',
+      'Content-Disposition': sanitizeHeaderValue(`attachment; filename="${safeRepoName}-${shortHash}.zip"`),
+      'Content-Length': String(contentLength),
+      'Cache-Control': 'no-store',
+      'X-Commit-Hash': sanitizeHeaderValue(commitRow.commit_hash),
+      'X-AP-Commit-Hash': sanitizeHeaderValue(commitRow.commit_hash),
+      'X-AP-Storage-Mode': sanitizeHeaderValue(hasIndex ? indexStorageMode : chunkedStream ? 'chunked' : 'legacy'),
+      'X-AP-Chunk-Count': sanitizeHeaderValue(indexChunkCount),
+      'X-AP-Archive-Size': String(contentLength),
+      'X-AP-Private-Filtered': hasPrivate ? 'true' : 'false',
+      'X-AP-Has-Index': hasIndex ? 'true' : 'false',
+    };
+    if (indexFileCount) responseHeaders['X-AP-File-Count'] = sanitizeHeaderValue(indexFileCount);
+    if (indexAddedCount) responseHeaders['X-AP-Added-Count'] = sanitizeHeaderValue(indexAddedCount);
+    if (indexModifiedCount) responseHeaders['X-AP-Modified-Count'] = sanitizeHeaderValue(indexModifiedCount);
+    if (indexUnchangedCount) responseHeaders['X-AP-Unchanged-Count'] = sanitizeHeaderValue(indexUnchangedCount);
+
     return new Response(responseBody, {
       status: 200,
-      headers: {
-        ...corsHeaders,
-        'Content-Type': 'application/zip',
-        'Content-Disposition': `attachment; filename="${safeRepoName}-${shortHash}.zip"`,
-        'Content-Length': String(contentLength),
-        'Cache-Control': 'no-store',
-        'X-Commit-Hash': commitRow.commit_hash,
-      },
+      headers: responseHeaders,
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);

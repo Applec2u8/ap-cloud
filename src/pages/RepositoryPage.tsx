@@ -17,11 +17,19 @@ import { parseUA } from '../lib/uaParser';
 import {
   GitBranch, Copy, Clock, CheckCircle2, Code, BookOpen,
   ArrowLeft, ChevronDown, GitCommit, History, Download,
-  Loader2, FolderOpen, AlertCircle, RefreshCw, Settings, Tag, LinkIcon, FileText, Trash2
+  Loader2, FolderOpen, AlertCircle, RefreshCw, Settings, Tag, LinkIcon, FileText, Trash2, Network, X
 } from 'lucide-react';
 import { useAdmin } from '../hooks/useAdmin';
 import { useFileVisibility } from '../hooks/useFileVisibility';
 import { downloadFilteredZip } from '../lib/downloadFilteredZip';
+import FileIndexMap from '../components/FileIndexMap';
+import {
+  fetchCommitFileIndex,
+  synthesizeLegacyFileIndex,
+  type CommitFileIndex,
+} from '../lib/fileIndex';
+import { downloadRepoArchiveBytes } from '../lib/repoArchive';
+import { unzipBytesInWorker } from '../lib/archiveWorkerClient';
 
 function timeAgo(iso: string): string {
   const diff = (Date.now() - new Date(iso).getTime()) / 1000;
@@ -47,7 +55,15 @@ const RepositoryPage: React.FC = () => {
   const { visibilityMap, setVisibility } = useFileVisibility(repoInfo?.id);
 
   const [showQuickSetup, setShowQuickSetup] = useState(false);
-  const [activeTab, setActiveTab] = useState<'files' | 'history'>('files');
+  const [activeTab, setActiveTab] = useState<'files' | 'map' | 'history'>('files');
+  const [repoMapIndex, setRepoMapIndex] = useState<CommitFileIndex | null>(null);
+  const [loadingMapIndex, setLoadingMapIndex] = useState(false);
+  const [commitMapModal, setCommitMapModal] = useState<{
+    commit: typeof commits[0];
+    index: CommitFileIndex | null;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
   const [copied, setCopied] = useState(false);
   const [deletingCommitId, setDeletingCommitId] = useState<string | null>(null);
   const [expandedMdFiles, setExpandedMdFiles] = useState<Set<string>>(new Set(['readme.md']));
@@ -126,6 +142,70 @@ const RepositoryPage: React.FC = () => {
     if (!repoInfo) return;
     setActiveTab('files');
     await loadFiles(repoInfo.id, commit);
+  };
+
+  const resolveCommitIndex = useCallback(
+    async (commit: typeof commits[0]): Promise<CommitFileIndex> => {
+      if (!repoInfo) throw new Error('Repository not loaded');
+      const existing = await fetchCommitFileIndex(repoInfo.id, commit.commit_hash);
+      if (existing) return existing;
+
+      // Legacy fallback: synthesize index from loaded files or downloaded archive
+      let commitFiles = activeCommit?.id === commit.id && files.length > 0 ? files : null;
+      if (!commitFiles) {
+        const bytes = await downloadRepoArchiveBytes(repoInfo.id, commit.commit_hash);
+        const extracted = await unzipBytesInWorker(bytes, true);
+        commitFiles = extracted.map((f) => ({
+          path: f.path,
+          size: f.size,
+          content: f.content,
+        }));
+      }
+      return synthesizeLegacyFileIndex({
+        repoId: repoInfo.id,
+        commit,
+        files: commitFiles,
+        visibilityMap,
+      });
+    },
+    [repoInfo, activeCommit, files, visibilityMap],
+  );
+
+  // Load File Index when switching to Repo Map tab
+  useEffect(() => {
+    if (activeTab !== 'map' || !repoInfo || !activeCommit) return;
+    if (repoMapIndex?.commit_hash === activeCommit.commit_hash) return;
+    let cancelled = false;
+    void Promise.resolve().then(async () => {
+      if (cancelled) return;
+      setLoadingMapIndex(true);
+      try {
+        const idx = await resolveCommitIndex(activeCommit);
+        if (!cancelled) setRepoMapIndex(idx);
+      } catch {
+        if (!cancelled) setRepoMapIndex(null);
+      } finally {
+        if (!cancelled) setLoadingMapIndex(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, repoInfo, activeCommit, repoMapIndex?.commit_hash, resolveCommitIndex]);
+
+  const handleOpenCommitMap = async (commit: typeof commits[0]) => {
+    setCommitMapModal({ commit, index: null, loading: true, error: null });
+    try {
+      const idx = await resolveCommitIndex(commit);
+      setCommitMapModal({ commit, index: idx, loading: false, error: null });
+    } catch (err: unknown) {
+      setCommitMapModal({
+        commit,
+        index: null,
+        loading: false,
+        error: err instanceof Error ? err.message : 'Failed to load commit index',
+      });
+    }
   };
 
   const handleDownloadCommit = async (commit: typeof commits[0]) => {
@@ -381,28 +461,30 @@ const RepositoryPage: React.FC = () => {
         <div className="mx-auto max-w-6xl w-full">
 
           {/* Repo Header Row */}
-          <div className="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-            <div className="flex items-center gap-2.5 sm:gap-3 flex-wrap">
-              <Button variant="outline" size="sm" className="h-8.5 gap-2 bg-muted/20 border-border/50 text-xs sm:text-sm">
+          <div className="mb-5 sm:mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-3">
+            <div className="flex items-center gap-2 sm:gap-3 flex-wrap">
+              <Button variant="outline" size="sm" className="h-8 gap-1.5 sm:gap-2 bg-muted/20 border-border/50 text-xs sm:text-sm px-2.5 sm:px-3">
                 <GitBranch className="h-3.5 w-3.5 text-muted-foreground" />
                 <span className="font-medium">{branch}</span>
                 <ChevronDown className="h-3 w-3 text-muted-foreground" />
               </Button>
-              <div className="flex items-center gap-1.5 text-xs sm:text-sm text-muted-foreground whitespace-nowrap">
+              <div className="flex items-center gap-1 text-xs sm:text-sm text-muted-foreground whitespace-nowrap">
                 <GitCommit className="h-3.5 w-3.5" />
                 <span className="font-semibold text-foreground">{commits.length}</span> commits
               </div>
-              <div className="flex items-center gap-1.5 text-xs sm:text-sm text-muted-foreground whitespace-nowrap">
+              <div className="flex items-center gap-1 text-xs sm:text-sm text-muted-foreground whitespace-nowrap">
                 <FolderOpen className="h-3.5 w-3.5" />
                 <span className="font-semibold text-foreground">{files.length}</span> files
               </div>
-              
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
               {/* Prominent Download Button */}
               {activeCommit && (
                 <Button 
                   variant="outline" 
                   size="sm" 
-                  className="h-8.5 gap-1.5 border-green-500/30 text-green-400 hover:bg-green-500/10 hover:text-green-300 ml-2"
+                  className="h-8 gap-1.5 border-green-500/30 text-green-400 hover:bg-green-500/10 hover:text-green-300 text-xs sm:text-sm px-2.5 sm:px-3"
                   onClick={() => handleDownloadCommit(activeCommit)}
                 >
                   <Download className="h-3.5 w-3.5" />
@@ -410,23 +492,23 @@ const RepositoryPage: React.FC = () => {
                   <span className="sm:hidden">Download</span>
                 </Button>
               )}
+              <Button
+                id="toggle-quick-setup-btn"
+                variant="default"
+                size="sm"
+                className={`h-8 gap-1.5 sm:gap-2 transition-all text-xs sm:text-sm font-semibold px-3 ${showQuickSetup ? 'bg-green-600 hover:bg-green-700 text-white' : 'bg-blue-600 hover:bg-blue-700 text-white'}`}
+                onClick={() => setShowQuickSetup(p => !p)}
+              >
+                <Code className="h-3.5 w-3.5" />
+                {showQuickSetup ? 'Hide Setup' : 'Code'}
+                <ChevronDown className={`h-3.5 w-3.5 transition-transform ${showQuickSetup ? 'rotate-180' : ''}`} />
+              </Button>
             </div>
-            <Button
-              id="toggle-quick-setup-btn"
-              variant="default"
-              size="sm"
-              className={`h-8.5 gap-2 transition-all self-start sm:self-auto text-xs sm:text-sm font-semibold ${showQuickSetup ? 'bg-green-600 hover:bg-green-700 text-white' : 'bg-blue-600 hover:bg-blue-700 text-white'}`}
-              onClick={() => setShowQuickSetup(p => !p)}
-            >
-              <Code className="h-3.5 w-3.5" />
-              {showQuickSetup ? 'Hide Setup' : 'Code'}
-              <ChevronDown className={`h-3.5 w-3.5 transition-transform ${showQuickSetup ? 'rotate-180' : ''}`} />
-            </Button>
           </div>
 
           {/* Quick Setup + Upload Panel */}
           {showQuickSetup && (
-            <div className="grid grid-cols-1 gap-6 items-start mb-6">
+            <div className="grid grid-cols-1 gap-4 sm:gap-5 items-start mb-5 sm:mb-6">
               <QuickSetup owner={resolvedOwner} repoName={resolvedRepo} />
               {isAdmin && <ManualUpload owner={resolvedOwner} repoName={resolvedRepo} onUploadSuccess={handleUploadSuccess} />}
             </div>
@@ -450,18 +532,24 @@ const RepositoryPage: React.FC = () => {
           {!loadingRepo && !repoError && (
             <>
               {/* Tabs */}
-              <div className="flex gap-1 mb-5 border-b border-border/60">
-                {(['files', 'history'] as const).map(tab => (
+              <div className="flex gap-1 mb-4 sm:mb-5 border-b border-border/60 overflow-x-auto no-scrollbar flex-nowrap">
+                {(['files', 'map', 'history'] as const).map(tab => (
                   <button
                     key={tab}
                     onClick={() => setActiveTab(tab)}
-                    className={`flex items-center gap-2 px-4 py-2.5 text-sm font-medium transition-colors border-b-2 -mb-px
+                    className={`flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-2 sm:py-2.5 text-xs sm:text-sm font-medium transition-colors border-b-2 -mb-px whitespace-nowrap shrink-0
                       ${activeTab === tab ? 'border-blue-500 text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'}`}
                   >
-                    {tab === 'files' ? <FolderOpen className="h-4 w-4" /> : <History className="h-4 w-4" />}
-                    {tab === 'files' ? 'Files' : 'Commit History'}
+                    {tab === 'files' ? (
+                      <FolderOpen className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
+                    ) : tab === 'map' ? (
+                      <Network className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
+                    ) : (
+                      <History className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
+                    )}
+                    {tab === 'files' ? 'Files' : tab === 'map' ? 'Map' : 'Commit History'}
                     {tab === 'history' && commits.length > 0 && (
-                      <Badge variant="outline" className="text-[10px] px-1.5 py-0">{commits.length}</Badge>
+                      <Badge variant="outline" className="text-[9px] sm:text-[10px] px-1.5 py-0">{commits.length}</Badge>
                     )}
                   </button>
                 ))}
@@ -651,6 +739,28 @@ const RepositoryPage: React.FC = () => {
                 </>
               )}
 
+              {/* ── Map Tab ── */}
+              {activeTab === 'map' && (
+                <div className="mb-8">
+                  {!activeCommit ? (
+                    <div className="rounded-xl border border-border/60 bg-card p-12 text-center text-sm text-muted-foreground">
+                      No commit selected yet.
+                    </div>
+                  ) : loadingMapIndex ? (
+                    <div className="rounded-xl border border-border/60 bg-card flex items-center justify-center py-20 gap-3 text-muted-foreground">
+                      <Loader2 className="h-5 w-5 animate-spin" />
+                      <span className="text-sm">Building File Index Map...</span>
+                    </div>
+                  ) : repoMapIndex ? (
+                    <FileIndexMap index={repoMapIndex} isAdmin={isAdmin} initialMode="all" />
+                  ) : (
+                    <div className="rounded-xl border border-border/60 bg-card p-12 text-center text-sm text-muted-foreground">
+                      Could not load File Index for this commit.
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* ── History Tab ── */}
               {activeTab === 'history' && (
                 <div className="rounded-xl border border-border/60 bg-card overflow-hidden shadow-sm mb-8">
@@ -718,6 +828,9 @@ const RepositoryPage: React.FC = () => {
                             <Button variant="outline" size="sm" className="h-7.5 px-3 text-xs gap-1.5" onClick={() => handleSelectCommit(commit)}>
                               <FolderOpen className="h-3.5 w-3.5" /> Browse
                             </Button>
+                            <Button variant="outline" size="sm" className="h-7.5 px-3 text-xs gap-1.5" onClick={() => void handleOpenCommitMap(commit)}>
+                              <Network className="h-3.5 w-3.5" /> Map
+                            </Button>
                             <Button variant="outline" size="sm" className="h-7.5 px-3 text-xs gap-1.5" onClick={() => handleDownloadCommit(commit)}>
                               <Download className="h-3.5 w-3.5" /> Download
                             </Button>
@@ -749,6 +862,55 @@ const RepositoryPage: React.FC = () => {
           )}
         </div>
       </main>
+
+      {/* Commit Map Modal */}
+      {commitMapModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/70 backdrop-blur-sm"
+          onClick={() => setCommitMapModal(null)}
+        >
+          <div
+            className="w-full max-w-6xl rounded-2xl border border-border/60 bg-card shadow-2xl overflow-hidden flex flex-col max-h-[92vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-border/60 bg-muted/40">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Network className="h-4 w-4 text-blue-400 shrink-0" />
+                <span className="font-semibold text-sm truncate">
+                  Commit Map · <code className="font-mono text-blue-400">{commitMapModal.commit.commit_hash.slice(0, 7)}</code> — {commitMapModal.commit.message}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCommitMapModal(null)}
+                className="rounded-md p-1.5 hover:bg-muted transition-colors"
+              >
+                <X className="h-4 w-4 text-muted-foreground" />
+              </button>
+            </div>
+            <div className="p-4 overflow-y-auto">
+              {commitMapModal.loading ? (
+                <div className="flex items-center justify-center py-20 gap-3 text-muted-foreground">
+                  <Loader2 className="h-5 w-5 animate-spin" />
+                  <span className="text-sm">Loading Commit File Index...</span>
+                </div>
+              ) : commitMapModal.error ? (
+                <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-6 text-center text-sm text-red-400">
+                  {commitMapModal.error}
+                </div>
+              ) : commitMapModal.index ? (
+                <FileIndexMap
+                  index={commitMapModal.index}
+                  isAdmin={isAdmin}
+                  initialMode="changes"
+                  allowModeSwitch={true}
+                  heightClass="h-[520px]"
+                />
+              ) : null}
+            </div>
+          </div>
+        </div>
+      )}
 
       <footer className="border-t border-border py-8 mt-12">
         <div className="mx-auto max-w-6xl px-4 text-center text-sm text-muted-foreground flex flex-col sm:flex-row items-center justify-between">

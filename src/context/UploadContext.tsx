@@ -8,6 +8,12 @@ import {
   prepareUploadArchive,
   type PreparedUploadArchive,
 } from '../lib/uploadPrep';
+import {
+  buildCommitFileIndex,
+  saveCommitFileIndex,
+  type FileIndexDiffResult,
+} from '../lib/fileIndex';
+import type { VisibilityMap } from '../hooks/useFileVisibility';
 
 const LS_KEY = 'ap_cloud_upload_task_v1';
 const IDB_NAME = 'ap_cloud_upload_db';
@@ -55,6 +61,9 @@ interface UploadContextValue {
     files: { path: string; file: File }[];
     commitMessage: string;
     preparedArchive?: PreparedUploadArchive;
+    indexDiff?: FileIndexDiffResult | null;
+    forceFullUpload?: boolean;
+    visibilityMap?: VisibilityMap;
   }) => Promise<void>;
   cancelUpload: () => void;
   dismissTask: () => void;
@@ -196,6 +205,17 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const taskRef = useRef<UploadTask | null>(task);
   taskRef.current = task;
   const resumedRef = useRef(false);
+  const pendingIndexMetaRef = useRef<
+    Map<
+      string,
+      {
+        indexDiff?: FileIndexDiffResult | null;
+        forceFullUpload?: boolean;
+        visibilityMap?: VisibilityMap;
+        files?: { path: string; file: File }[];
+      }
+    >
+  >(new Map());
 
   const updateTask = useCallback((updater: UploadTask | null | ((prev: UploadTask | null) => UploadTask | null)) => {
     setTask((prev) => {
@@ -216,6 +236,7 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const filesToRemove = [
           `${repoId}/${commitHash}/source.zip`,
           `${repoId}/${commitHash}/manifest.json`,
+          `${repoId}/${commitHash}/file-index.json`,
           `${repoId}/${commitHash}/files.json`,
           `${repoId}/${commitHash}/commit-meta.json`,
         ];
@@ -562,19 +583,39 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           throw new DOMException('Upload cancelled by user', 'AbortError');
         }
 
-        // 3. Record commit metadata in DB (with safe fallback if optional columns don't exist yet)
+        // 3. Build & save File Index (single source of truth), then record commit metadata in DB
         updateTask((prev) =>
           prev
             ? {
                 ...prev,
                 status: 'committing',
-                statusText: 'Recording commit...',
+                statusText: 'Saving file index & recording commit...',
                 progress: 96,
                 storageMode: finalStorageMode,
                 updatedAt: Date.now(),
               }
             : prev,
         );
+
+        const indexMeta = pendingIndexMetaRef.current.get(initialTask.id);
+        let fileIndexSummary: Record<string, unknown> | null = null;
+        let parentCommitHash: string | null = null;
+        if (indexMeta && (indexMeta.indexDiff || (indexMeta.files && indexMeta.files.length > 0))) {
+          const builtIndex = await buildCommitFileIndex({
+            repoId,
+            commitHash,
+            parentCommitHash: indexMeta.indexDiff?.parentCommitHash ?? null,
+            storageMode: finalStorageMode,
+            chunkCount: totalChunks,
+            diffItems: indexMeta.indexDiff?.items ?? null,
+            fallbackFiles: indexMeta.files ?? [],
+            visibilityMap: indexMeta.visibilityMap ?? {},
+            forceFullUpload: indexMeta.forceFullUpload ?? false,
+          });
+          await saveCommitFileIndex(repoId, commitHash, builtIndex);
+          fileIndexSummary = builtIndex.summary as unknown as Record<string, unknown>;
+          parentCommitHash = builtIndex.parent_commit_hash ?? null;
+        }
 
         const { error: commitErr } = await supabase.from('commits').insert({
           repo_id: repoId,
@@ -583,6 +624,8 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           archive_size: totalBytes,
           chunk_count: totalChunks,
           storage_mode: finalStorageMode,
+          ...(fileIndexSummary ? { file_index_summary: fileIndexSummary } : {}),
+          ...(parentCommitHash ? { parent_commit_hash: parentCommitHash } : {}),
         });
 
         if (commitErr) {
@@ -596,8 +639,26 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               repo_id: repoId,
               commit_hash: commitHash,
               message: commitMessage,
+              archive_size: totalBytes,
+              chunk_count: totalChunks,
+              storage_mode: finalStorageMode,
             });
-            if (fallbackErr) throw fallbackErr;
+            if (fallbackErr) {
+              const isMissingSizeCol =
+                fallbackErr.code === '42703' ||
+                fallbackErr.code === 'PGRST204' ||
+                /column .* does not exist|schema cache/i.test(fallbackErr.message ?? '');
+              if (isMissingSizeCol) {
+                const { error: minErr } = await supabase.from('commits').insert({
+                  repo_id: repoId,
+                  commit_hash: commitHash,
+                  message: commitMessage,
+                });
+                if (minErr) throw minErr;
+              } else {
+                throw fallbackErr;
+              }
+            }
           } else {
             throw commitErr;
           }
@@ -679,6 +740,7 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           );
         }
       } finally {
+        pendingIndexMetaRef.current.delete(initialTask.id);
         if (abortControllerRef.current === abortController) {
           abortControllerRef.current = null;
         }
@@ -720,18 +782,32 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       files,
       commitMessage,
       preparedArchive,
+      indexDiff,
+      forceFullUpload,
+      visibilityMap,
     }: {
       owner: string;
       repoName: string;
       files: { path: string; file: File }[];
       commitMessage: string;
       preparedArchive?: PreparedUploadArchive;
+      indexDiff?: FileIndexDiffResult | null;
+      forceFullUpload?: boolean;
+      visibilityMap?: VisibilityMap;
     }) => {
       if (taskRef.current && isStatusActive(taskRef.current.status)) {
         throw new Error('An upload is already in progress. Cancel or wait for it to finish.');
       }
 
       const tempId = `upload_${Date.now()}`;
+      if (indexDiff || files.length > 0) {
+        pendingIndexMetaRef.current.set(tempId, {
+          indexDiff,
+          forceFullUpload,
+          visibilityMap,
+          files,
+        });
+      }
       const abortController = new AbortController();
       abortControllerRef.current = abortController;
 
