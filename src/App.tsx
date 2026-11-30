@@ -19,59 +19,6 @@ import BackgroundUploadWidget from './components/BackgroundUploadWidget';
 import { ensureDeviceTokenRegistered } from './lib/deviceToken';
 
 /**
- * Updates the <link rel="manifest"> dynamically for the current route so that
- * "Add to Home Screen" on mobile (iOS Safari / Android Chrome) saves the exact
- * subpath (e.g. /repo/ap-cloud/test or /cloud-admin) instead of snapping to "/".
- */
-const DynamicManifestUpdater: React.FC = () => {
-  const location = useLocation();
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof document === 'undefined') return;
-    const origin = window.location.origin;
-    const currentUrl = `${origin}${location.pathname}${location.search}${location.hash}`;
-    const manifestObj = {
-      id: `${location.pathname}${location.search}` || '/',
-      name: 'AP-Cloud · File Distribution',
-      short_name: 'AP-Cloud',
-      description: 'AP-Cloud — Mini cloud system for distributing installer files.',
-      start_url: currentUrl,
-      scope: `${origin}/`,
-      display: 'standalone',
-      background_color: '#ffffff',
-      theme_color: '#2563eb',
-      icons: [
-        {
-          src: `${origin}/apple-touch-icon.png`,
-          sizes: '180x180',
-          type: 'image/png',
-        },
-        {
-          src: `${origin}/AP-Cloud.png`,
-          sizes: '500x500',
-          type: 'image/png',
-          purpose: 'any',
-        },
-      ],
-    };
-
-    const href = `data:application/manifest+json;charset=utf-8,${encodeURIComponent(
-      JSON.stringify(manifestObj),
-    )}`;
-
-    let link = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
-    if (!link) {
-      link = document.createElement('link');
-      link.rel = 'manifest';
-      document.head.appendChild(link);
-    }
-    link.href = href;
-  }, [location.pathname, location.search, location.hash]);
-
-  return null;
-};
-
-/**
  * Centralizes device_token verification & synchronization at the top level of the app
  * across all routes (/, /cloud-admin/*, /repo/*, /404, etc.) on every page load,
  * refresh, and route navigation. Deduplicated by ensureDeviceTokenRegistered().
@@ -90,7 +37,6 @@ const App: React.FC = () => {
   return (
     <BrowserRouter>
       <DeviceTokenSync />
-      <DynamicManifestUpdater />
       <UploadProvider>
         <Routes>
         {/* Public catalog */}
