@@ -41,13 +41,24 @@ function formatNodeSize(bytes?: number): string {
 
 function buildTree(files: RepoFile[], basePath: string): TreeNode[] {
   const root: TreeNode = { name: '', fullPath: '', isDir: true, children: [] };
+  const childMaps = new WeakMap<TreeNode, Map<string, TreeNode>>();
 
+  const getChildMap = (n: TreeNode): Map<string, TreeNode> => {
+    let m = childMaps.get(n);
+    if (!m) {
+      m = new Map();
+      childMaps.set(n, m);
+    }
+    return m;
+  };
+
+  const prefix = basePath ? `${basePath}/` : '';
   const relevant = basePath
-    ? files.filter(f => f.path.startsWith(basePath + '/') || f.path.startsWith(basePath === '' ? '' : basePath))
+    ? files.filter(f => f.path.startsWith(prefix))
     : files;
 
   for (const file of relevant) {
-    const relativePath = basePath ? file.path.slice(basePath.length + 1) : file.path;
+    const relativePath = basePath ? file.path.slice(prefix.length) : file.path;
     if (!relativePath) continue;
 
     const parts = relativePath.split('/');
@@ -57,12 +68,12 @@ function buildTree(files: RepoFile[], basePath: string): TreeNode[] {
       const part = parts[i];
       if (!part) continue;
       const isLast = i === parts.length - 1;
-      const fullPath = basePath
-        ? basePath + '/' + parts.slice(0, i + 1).join('/')
-        : parts.slice(0, i + 1).join('/');
-
-      let child = node.children.find(c => c.name === part);
+      const map = getChildMap(node);
+      let child = map.get(part);
       if (!child) {
+        const fullPath = basePath
+          ? `${basePath}/${parts.slice(0, i + 1).join('/')}`
+          : parts.slice(0, i + 1).join('/');
         child = {
           name: part,
           fullPath,
@@ -70,6 +81,7 @@ function buildTree(files: RepoFile[], basePath: string): TreeNode[] {
           size: isLast ? file.size : undefined,
           children: [],
         };
+        map.set(part, child);
         node.children.push(child);
       }
       if (!isLast) node = child;
@@ -158,11 +170,12 @@ interface TreeRowProps {
   onToggleVisibility: (path: string, isPublic: boolean) => void;
 }
 
-const TreeRow: React.FC<TreeRowProps> = ({
+const TreeRow: React.FC<TreeRowProps> = React.memo(({
   node, depth, owner, repoName, branch, currentPath,
   isAdmin, visibilityMap, savingPaths, onToggleVisibility,
 }) => {
   const [open, setOpen] = useState(false);
+  const [hasOpened, setHasOpened] = useState(false);
   const navigate = useNavigate();
 
   const effectivePublic = useMemo(
@@ -170,7 +183,12 @@ const TreeRow: React.FC<TreeRowProps> = ({
     [node.fullPath, visibilityMap],
   );
 
-  const handleFolderClick = () => setOpen(o => !o);
+  const handleFolderClick = () => {
+    setOpen(o => {
+      if (!o && !hasOpened) setHasOpened(true);
+      return !o;
+    });
+  };
 
   // Non-admin clicking a private file: block navigation
   const handleFileClick = () => {
@@ -249,7 +267,7 @@ const TreeRow: React.FC<TreeRowProps> = ({
               className="border-l border-border/30"
               style={{ marginLeft: `${folderPadding + 7}px` }}
             >
-              {node.children.map(child => (
+              {hasOpened && node.children.map(child => (
                 <TreeRow key={child.fullPath} node={child} {...childProps} />
               ))}
             </div>
@@ -297,7 +315,7 @@ const TreeRow: React.FC<TreeRowProps> = ({
       )}
     </div>
   );
-};
+});
 
 // ── FileExplorer (top-level) ────────────────────────────────────────────
 interface FileExplorerProps {

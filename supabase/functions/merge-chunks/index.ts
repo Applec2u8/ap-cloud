@@ -79,6 +79,44 @@ serve(async (req) => {
       if (computed > 0) contentLength = computed;
     }
 
+    // Fast path: if total archive size exceeds Supabase Storage single-object limit (50 MB),
+    // skip streaming into source.zip (which would fail with 413 or timeout) and save manifest.json directly.
+    const STORAGE_SINGLE_OBJECT_LIMIT_BYTES = 50 * 1024 * 1024;
+    if (contentLength && contentLength > STORAGE_SINGLE_OBJECT_LIMIT_BYTES) {
+      const supabase = createClient(supabaseUrl, supabaseServiceKey);
+      const manifestPath = `${repoId}/${commitHash}/manifest.json`;
+      const manifest = JSON.stringify({
+        version: 1,
+        chunked: true,
+        totalChunks,
+        totalSize: contentLength,
+        chunkPattern: 'chunks/part-{i}',
+        createdAt: new Date().toISOString(),
+      });
+
+      const { error: manifestErr } = await supabase.storage
+        .from(BUCKET)
+        .upload(manifestPath, new Blob([manifest], { type: 'application/json' }), {
+          contentType: 'application/json',
+          upsert: true,
+        });
+
+      if (manifestErr) {
+        return jsonResponse(
+          { error: `Archive exceeds 50 MB and manifest save failed: ${manifestErr.message}` },
+          500,
+        );
+      }
+
+      return jsonResponse({
+        success: true,
+        chunked: true,
+        path: manifestPath,
+        commitHash,
+        totalSize: contentLength,
+      });
+    }
+
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
         try {

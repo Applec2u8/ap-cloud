@@ -6,9 +6,13 @@ import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
 import { useUpload } from '../context/UploadContext';
 import {
+  analyzeUploadFiles,
   formatBytesToMb,
+  formatOversizedFilesError,
   prepareUploadArchive,
+  type ArchivePrepareProgress,
   type PreparedUploadArchive,
+  type UploadFilesAnalysis,
 } from '../lib/uploadPrep';
 
 interface ManualUploadProps {
@@ -128,14 +132,32 @@ const HelpModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 // ── Commit Message Modal ──────────────────────────────────────────────────────
 const CommitMessageModal: React.FC<{
   fileCount: number;
+  analysis: UploadFilesAnalysis | null;
+  prepProgress: ArchivePrepareProgress | null;
   preview: PreparedUploadArchive | null;
   isPreviewing: boolean;
   previewError: string | null;
   onConfirm: (message: string) => void;
   onCancel: () => void;
-}> = ({ fileCount, preview, isPreviewing, previewError, onConfirm, onCancel }) => {
+}> = ({
+  fileCount,
+  analysis,
+  prepProgress,
+  preview,
+  isPreviewing,
+  previewError,
+  onConfirm,
+  onCancel,
+}) => {
   const [message, setMessage] = useState('Manual web upload');
-  const canConfirm = !isPreviewing && !previewError && !!preview;
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const canConfirm = !isPreviewing && !previewError && !!preview && !isSubmitting;
+
+  const triggerConfirm = () => {
+    if (!canConfirm) return;
+    setIsSubmitting(true);
+    onConfirm(message.trim() || 'Manual web upload');
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
@@ -146,24 +168,62 @@ const CommitMessageModal: React.FC<{
         </div>
         <div className="p-5 flex flex-col gap-4">
           <p className="text-sm text-muted-foreground">
-            Selected <strong className="text-foreground">{fileCount} files</strong>. Add a commit message to describe your changes.
+            Selected <strong className="text-foreground">{fileCount} files</strong>
+            {analysis ? (
+              <>
+                {' '}(<strong className="text-foreground font-mono">{formatBytesToMb(analysis.rawBytes)}</strong> valid)
+              </>
+            ) : null}
+            . Add a commit message to describe your changes.
           </p>
 
           {/* Pre-upload Size & Chunk Preview */}
           <div className="rounded-xl border border-border/60 bg-muted/30 p-3.5 text-xs flex flex-col gap-2">
             {isPreviewing ? (
-              <div className="flex items-center gap-2 text-muted-foreground py-1">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-500" />
-                <span>Calculating archive size &amp; chunk plan...</span>
+              <div className="flex flex-col gap-2 py-0.5">
+                <div className="flex items-center justify-between gap-2 text-muted-foreground">
+                  <span className="flex items-center gap-2">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-500 shrink-0" />
+                    <span>Compressing &amp; planning chunks (50 MB/object limit)...</span>
+                  </span>
+                  <span className="font-mono font-semibold text-foreground shrink-0">
+                    {prepProgress ? `${prepProgress.percent}%` : '0%'}
+                  </span>
+                </div>
+                <Progress value={prepProgress?.percent ?? 0} className="h-1.5" />
+                <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                  <span>
+                    {prepProgress
+                      ? `Files: ${prepProgress.processedFiles} / ${prepProgress.totalFiles}`
+                      : 'Analyzing files...'}
+                  </span>
+                  <span className="font-mono">
+                    {prepProgress
+                      ? `~${formatBytesToMb(prepProgress.compressedBytes)} · ${prepProgress.estimatedChunks} ${prepProgress.estimatedChunks === 1 ? 'chunk' : 'chunks'}`
+                      : analysis
+                        ? `${formatBytesToMb(analysis.rawBytes)} raw`
+                        : ''}
+                  </span>
+                </div>
               </div>
             ) : previewError ? (
-              <div className="text-red-400">{previewError}</div>
+              <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-2.5 text-red-400 leading-relaxed">
+                {previewError}
+              </div>
             ) : preview ? (
               <>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-muted-foreground">Original size ({preview.validFilesCount} files)</span>
                   <span className="font-mono font-semibold text-foreground">{formatBytesToMb(preview.rawBytes)}</span>
                 </div>
+                {preview.largestFile && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">Largest single file</span>
+                    <span className="font-mono text-muted-foreground truncate max-w-[210px]" title={preview.largestFile.path}>
+                      {formatBytesToMb(preview.largestFile.size)}
+                    </span>
+                  </div>
+                )}
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-muted-foreground">Compressed ZIP size</span>
                   <span className="font-mono font-semibold text-foreground">{formatBytesToMb(preview.zipBytes)}</span>
@@ -173,13 +233,33 @@ const CommitMessageModal: React.FC<{
                   <span className="font-mono font-semibold text-blue-400">
                     {preview.isDirect
                       ? '1 chunk (direct upload)'
-                      : `${preview.chunkCount} chunks × ${formatBytesToMb(preview.chunkSizeBytes, 0)}`}
+                      : `${preview.chunkCount} chunks × ~${formatBytesToMb(preview.chunkSizeBytes)}`}
                   </span>
                 </div>
+                {!preview.isDirect && preview.chunkSizes.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    {preview.chunkSizes.slice(0, 6).map((sz, idx) => (
+                      <span
+                        key={idx}
+                        className="rounded border border-border/50 bg-background/60 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                      >
+                        Chunk {idx + 1}: ~{formatBytesToMb(sz)}
+                      </span>
+                    ))}
+                    {preview.chunkSizes.length > 6 && (
+                      <span className="px-1 py-0.5 font-mono text-[10px] text-muted-foreground">
+                        +{preview.chunkSizes.length - 6} more (~{formatBytesToMb(preview.chunkSizes[preview.chunkSizes.length - 1])} last)
+                      </span>
+                    )}
+                  </div>
+                )}
                 <div className="border-t border-border/50 pt-2 mt-0.5 flex items-center justify-between gap-2">
                   <span className="font-medium text-foreground">Total sent to Supabase</span>
                   <span className="font-mono font-bold text-emerald-400">{formatBytesToMb(preview.zipBytes)}</span>
                 </div>
+                <p className="text-[11px] text-muted-foreground/90 leading-relaxed">
+                  {preview.planReason}
+                </p>
                 {preview.skippedFilesCount > 0 && (
                   <p className="text-[11px] text-muted-foreground/80">
                     Skipped {preview.skippedFilesCount} ignored files (e.g. node_modules, dist, .git).
@@ -202,21 +282,21 @@ const CommitMessageModal: React.FC<{
                 placeholder="Describe what changed..."
                 autoFocus
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && message.trim() && canConfirm) onConfirm(message.trim());
-                  if (e.key === 'Escape') onCancel();
+                  if (e.key === 'Enter' && message.trim() && canConfirm) triggerConfirm();
+                  if (e.key === 'Escape' && !isSubmitting) onCancel();
                 }}
               />
             </div>
           </div>
           <div className="flex gap-3 justify-end">
-            <Button variant="outline" size="sm" onClick={onCancel}>Cancel</Button>
+            <Button variant="outline" size="sm" disabled={isSubmitting} onClick={onCancel}>Cancel</Button>
             <Button
               size="sm"
               disabled={!canConfirm}
               className="bg-green-600 hover:bg-green-700 text-white disabled:opacity-50"
-              onClick={() => onConfirm(message.trim() || 'Manual web upload')}
+              onClick={triggerConfirm}
             >
-              <Upload className="h-3.5 w-3.5 mr-1.5" /> Upload & Commit
+              <Upload className="h-3.5 w-3.5 mr-1.5" /> {isSubmitting ? 'Starting...' : 'Upload & Commit'}
             </Button>
           </div>
         </div>
@@ -232,14 +312,21 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
   const [localError, setLocalError] = useState<string | null>(null);
   const [showHelp, setShowHelp] = useState(false);
   const [pendingFiles, setPendingFiles] = useState<{ path: string; file: File }[] | null>(null);
+  const [pendingAnalysis, setPendingAnalysis] = useState<UploadFilesAnalysis | null>(null);
+  const [prepProgress, setPrepProgress] = useState<ArchivePrepareProgress | null>(null);
   const [pendingPreview, setPendingPreview] = useState<PreparedUploadArchive | null>(null);
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [showCommitModal, setShowCommitModal] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const notifiedTaskRef = useRef<string | null>(null);
+  // Pre-seed with any task already completed on mount so opening the panel later
+  // does not re-fire onUploadSuccess and immediately close itself.
+  const notifiedTaskRef = useRef<string | null>(
+    task?.repoName === repoName && task?.status === 'completed' ? task.id : null,
+  );
   const previewSeqRef = useRef(0);
+  const previewAbortRef = useRef<AbortController | null>(null);
 
   const isThisRepoTask = task?.repoName === repoName;
   const uploading = isThisRepoTask && isActive;
@@ -272,27 +359,56 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
   };
 
   const openPreviewModal = useCallback((files: { path: string; file: File }[]) => {
+    previewAbortRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+
     const seq = ++previewSeqRef.current;
     setPendingFiles(files);
+    setPendingAnalysis(null);
+    setPrepProgress(null);
     setPendingPreview(null);
     setPreviewError(null);
     setIsPreviewing(true);
     setShowCommitModal(true);
 
-    void prepareUploadArchive(files)
-      .then((res) => {
-        if (previewSeqRef.current !== seq) return;
+    void (async () => {
+      try {
+        // Yield a frame so the modal & spinner render immediately
+        await new Promise<void>((r) => setTimeout(r, 0));
+        if (controller.signal.aborted || previewSeqRef.current !== seq) return;
+
+        // Step 1: Instant metadata scan (detects >50 MB single files before reading any bytes)
+        const analysis = await analyzeUploadFiles(files);
+        if (controller.signal.aborted || previewSeqRef.current !== seq) return;
+        setPendingAnalysis(analysis);
+
+        if (analysis.oversizedFiles.length > 0) {
+          setPreviewError(formatOversizedFilesError(analysis.oversizedFiles));
+          return;
+        }
+
+        // Step 2: Compress in dedicated Web Worker with live progress & cancel support
+        const res = await prepareUploadArchive(files, {
+          analysis,
+          signal: controller.signal,
+          onProgress: (p) => {
+            if (!controller.signal.aborted && previewSeqRef.current === seq) {
+              setPrepProgress(p);
+            }
+          },
+        });
+        if (controller.signal.aborted || previewSeqRef.current !== seq) return;
         setPendingPreview(res);
-      })
-      .catch((err: unknown) => {
-        if (previewSeqRef.current !== seq) return;
+      } catch (err: unknown) {
+        if (controller.signal.aborted || previewSeqRef.current !== seq) return;
         setPreviewError(err instanceof Error ? err.message : 'Failed to analyze selected files.');
-      })
-      .finally(() => {
+      } finally {
         if (previewSeqRef.current === seq) {
           setIsPreviewing(false);
         }
-      });
+      }
+    })();
   }, []);
 
   const collectFiles = async (items: DataTransferItemList): Promise<{ path: string; file: File }[]> => {
@@ -301,6 +417,9 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
       if (entry.isFile) {
         const file = await new Promise<File>((res) => entry.file(res));
         files.push({ path: pathPrefix + file.name, file });
+        if (files.length % 80 === 0) {
+          await new Promise<void>((r) => setTimeout(r, 0));
+        }
       } else if (entry.isDirectory) {
         const reader = entry.createReader();
         let batch: any[] = [];
@@ -355,20 +474,38 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
   };
 
   const handleCommitConfirm = async (message: string) => {
+    previewAbortRef.current = null;
     setShowCommitModal(false);
     const filesToUpload = pendingFiles;
     const prepared = pendingPreview ?? undefined;
     setPendingFiles(null);
+    setPendingAnalysis(null);
+    setPrepProgress(null);
     setPendingPreview(null);
     setPreviewError(null);
-    if (filesToUpload) await startUpload(filesToUpload, message, prepared);
+    if (!filesToUpload && !prepared) return;
+
+    // Yield two paint frames so the modal visually closes before starting upload work
+    await new Promise<void>((resolve) => {
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 0)));
+      } else {
+        setTimeout(resolve, 16);
+      }
+    });
+
+    await startUpload(prepared ? [] : (filesToUpload ?? []), message, prepared);
   };
 
   const handleCommitCancel = () => {
     previewSeqRef.current++;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
     setShowCommitModal(false);
     setIsPreviewing(false);
     setPendingFiles(null);
+    setPendingAnalysis(null);
+    setPrepProgress(null);
     setPendingPreview(null);
     setPreviewError(null);
   };
@@ -379,6 +516,8 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
       {showCommitModal && pendingFiles && (
         <CommitMessageModal
           fileCount={pendingFiles.length}
+          analysis={pendingAnalysis}
+          prepProgress={prepProgress}
           preview={pendingPreview}
           isPreviewing={isPreviewing}
           previewError={previewError}
@@ -481,8 +620,7 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
               <div className="rounded-lg border border-blue-500/15 bg-blue-500/5 px-4 py-3 flex gap-3 items-start">
                 <FileText className="h-4 w-4 text-blue-400 flex-shrink-0 mt-0.5" />
                 <p className="text-xs text-muted-foreground leading-relaxed">
-                  Archives up to 40 MB are uploaded directly in one request; larger uploads (&gt; 40 MB) are split into 5 MB chunks and merged on our servers.
-                  Each upload creates a new commit entry in the history.
+                  Archives up to 40 MB are uploaded directly in one request; larger archives (&gt; 40 MB) are split proportionally into chunks under the 50 MB single-object quota. Single files over 50 MB are blocked before upload.
                   Click <button onClick={() => setShowHelp(true)} className="text-blue-400 underline underline-offset-2">ap-cloud.json help</button> to learn about custom ignore rules.
                 </p>
               </div>

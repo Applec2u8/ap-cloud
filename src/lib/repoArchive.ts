@@ -38,28 +38,27 @@ async function fetchWithProgress(
   }
 
   const reader = res.body.getReader();
-  const result = new Uint8Array(contentLength);
-  let offset = 0;
+  const chunks: Uint8Array[] = [];
+  let totalReceived = 0;
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    if (!value) continue;
-
-    // Guard in case server sends more than Content-Length
-    if (offset + value.byteLength <= result.byteLength) {
-      result.set(value, offset);
-      offset += value.byteLength;
-    } else {
-      const grown = new Uint8Array(offset + value.byteLength);
-      grown.set(result.subarray(0, offset));
-      grown.set(value, offset);
-      return grown;
-    }
-    onProgress?.(offset, contentLength);
+    if (!value || value.byteLength === 0) continue;
+    chunks.push(value);
+    totalReceived += value.byteLength;
+    onProgress?.(totalReceived, contentLength > 0 ? contentLength : totalReceived);
   }
 
-  return offset === contentLength ? result : result.subarray(0, offset);
+  // Concatenate all received chunks into a single Uint8Array
+  if (chunks.length === 1) return chunks[0];
+  const merged = new Uint8Array(totalReceived);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
 }
 
 /**

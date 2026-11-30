@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useState, useCallback, useRef } from 'react';
-import { unzip } from 'fflate';
 import { supabase } from '../supabaseClient';
 import { downloadRepoArchiveBytes } from '../lib/repoArchive';
+import { unzipBytesInWorker } from '../lib/archiveWorkerClient';
 
 export interface RepoFile {
   path: string;
@@ -54,24 +54,35 @@ export const useRepo = () => {
   return ctx;
 };
 
-// ─── IndexedDB archive cache (persists full ZIP bytes across page refresh) ────
+// ─── IndexedDB archive cache (persists ZIP bytes <= 40 MB across page refresh) ────
 const ARCHIVE_IDB_NAME = 'ap_cloud_archive_cache_v1';
+const ARCHIVE_IDB_VERSION = 2;
 const ARCHIVE_IDB_STORE = 'archives';
+const ARCHIVE_META_STORE = 'archive_meta';
 const ARCHIVE_CACHE_MAX = 5;
+const ARCHIVE_CACHE_MAX_BYTES = 40 * 1024 * 1024; // 40 MB cap to prevent Main Thread IDB stalls
 
 interface CachedArchiveRecord {
   key: string;
-  bytes: Uint8Array;
+  bytes: Blob | Uint8Array;
+  cachedAt: number;
+}
+
+interface CachedArchiveMeta {
+  key: string;
   cachedAt: number;
 }
 
 function openArchiveDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(ARCHIVE_IDB_NAME, 1);
+    const req = indexedDB.open(ARCHIVE_IDB_NAME, ARCHIVE_IDB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(ARCHIVE_IDB_STORE)) {
         db.createObjectStore(ARCHIVE_IDB_STORE, { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains(ARCHIVE_META_STORE)) {
+        db.createObjectStore(ARCHIVE_META_STORE, { keyPath: 'key' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -89,29 +100,63 @@ async function getArchiveFromIdb(cacheKey: string): Promise<Uint8Array | null> {
       req.onerror = () => reject(req.error);
     });
     db.close();
-    return record?.bytes ?? null;
+    if (!record?.bytes) return null;
+    if (record.bytes instanceof Blob) {
+      return new Uint8Array(await record.bytes.arrayBuffer());
+    }
+    return record.bytes;
   } catch {
     return null;
   }
 }
 
-async function saveArchiveToIdb(cacheKey: string, bytes: Uint8Array): Promise<void> {
+async function deleteArchiveFromIdb(cacheKey: string): Promise<void> {
   try {
     const db = await openArchiveDb();
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(ARCHIVE_IDB_STORE, 'readwrite');
+      const tx = db.transaction([ARCHIVE_IDB_STORE, ARCHIVE_META_STORE], 'readwrite');
+      tx.objectStore(ARCHIVE_IDB_STORE).delete(cacheKey);
+      tx.objectStore(ARCHIVE_META_STORE).delete(cacheKey);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // ignore — best-effort cache invalidation
+  }
+}
+
+async function saveArchiveToIdb(cacheKey: string, data: Blob | Uint8Array): Promise<void> {
+  try {
+    const byteSize = data instanceof Blob ? data.size : data.byteLength;
+    if (byteSize <= 0 || byteSize > ARCHIVE_CACHE_MAX_BYTES) {
+      return;
+    }
+
+    const stored = data instanceof Blob ? data : new Blob([data as unknown as BlobPart], { type: 'application/zip' });
+    const db = await openArchiveDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([ARCHIVE_IDB_STORE, ARCHIVE_META_STORE], 'readwrite');
       const store = tx.objectStore(ARCHIVE_IDB_STORE);
-      const getAllReq = store.getAll();
-      getAllReq.onsuccess = () => {
-        const all = (getAllReq.result as CachedArchiveRecord[]) ?? [];
-        if (all.length >= ARCHIVE_CACHE_MAX) {
-          all.sort((a, b) => a.cachedAt - b.cachedAt);
-          const toDelete = all.slice(0, all.length - ARCHIVE_CACHE_MAX + 1);
+      const metaStore = tx.objectStore(ARCHIVE_META_STORE);
+
+      // Read lightweight metadata only (never loads ZIP Blobs into RAM)
+      const metaReq = metaStore.getAll();
+      metaReq.onsuccess = () => {
+        const allMeta = (metaReq.result as CachedArchiveMeta[]) ?? [];
+        if (allMeta.length >= ARCHIVE_CACHE_MAX) {
+          allMeta.sort((a, b) => a.cachedAt - b.cachedAt);
+          const toDelete = allMeta.slice(0, allMeta.length - ARCHIVE_CACHE_MAX + 1);
           for (const item of toDelete) {
-            if (item.key !== cacheKey) store.delete(item.key);
+            if (item.key !== cacheKey) {
+              store.delete(item.key);
+              metaStore.delete(item.key);
+            }
           }
         }
-        store.put({ key: cacheKey, bytes, cachedAt: Date.now() } satisfies CachedArchiveRecord);
+        const now = Date.now();
+        metaStore.put({ key: cacheKey, cachedAt: now } satisfies CachedArchiveMeta);
+        store.put({ key: cacheKey, bytes: stored, cachedAt: now } satisfies CachedArchiveRecord);
       };
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
@@ -123,23 +168,15 @@ async function saveArchiveToIdb(cacheKey: string, bytes: Uint8Array): Promise<vo
 }
 
 function unzipBytes(uint8: Uint8Array): Promise<RepoFile[]> {
-  return new Promise<RepoFile[]>((resolve, reject) => {
-    unzip(uint8, (err, unzipped) => {
-      if (err) return reject(err);
-      const files = Object.entries(unzipped)
-        .filter(([name]) => !name.endsWith('/'))
-        .map(([filePath, content]) => ({
-          path: filePath,
-          size: content.byteLength,
-          content,
-        }));
-      resolve(files);
-    });
-  });
+  return unzipBytesInWorker(uint8, true);
 }
 
 // ─── Download + unzip archive, with IndexedDB persistence across refresh ───────
-async function downloadAndUnzip(repoId: string, commitHash: string): Promise<RepoFile[]> {
+async function downloadAndUnzip(
+  repoId: string,
+  commitHash: string,
+  storageMode?: string | null,
+): Promise<RepoFile[]> {
   const cacheKey = `${repoId}/${commitHash}`;
 
   // 1. Check IndexedDB cache first (0 network bytes on page refresh / BlobPage reload)
@@ -148,7 +185,9 @@ async function downloadAndUnzip(repoId: string, commitHash: string): Promise<Rep
     try {
       return await unzipBytes(cachedBytes);
     } catch {
-      // Cached archive corrupted — fall through to re-download
+      // Cached archive is corrupted — delete it so we don't serve bad data again on next refresh
+      void deleteArchiveFromIdb(cacheKey);
+      // Fall through to re-download a fresh copy
     }
   }
 
@@ -156,13 +195,15 @@ async function downloadAndUnzip(repoId: string, commitHash: string): Promise<Rep
   let uint8: Uint8Array | null = null;
 
   // 2. Classic fast path: direct Storage download for source.zip (old commits & <= 50 MB)
-  try {
-    const { data, error } = await supabase.storage.from('repo-storage').download(zipPath);
-    if (!error && data) {
-      uint8 = new Uint8Array(await data.arrayBuffer());
+  if (storageMode !== 'chunked') {
+    try {
+      const { data, error } = await supabase.storage.from('repo-storage').download(zipPath);
+      if (!error && data) {
+        uint8 = new Uint8Array(await data.arrayBuffer());
+      }
+    } catch {
+      // ignore — fall through to chunked path
     }
-  } catch {
-    // ignore — fall through to chunked path
   }
 
   // 3. Fallback for chunked archives (>50 MB, stored as chunks/part-* + manifest.json)
@@ -170,10 +211,21 @@ async function downloadAndUnzip(repoId: string, commitHash: string): Promise<Rep
     uint8 = await downloadRepoArchiveBytes(repoId, commitHash);
   }
 
-  // Save to IndexedDB for instant subsequent refreshes
-  await saveArchiveToIdb(cacheKey, uint8);
+  // Snapshot Blob before unzipBytes transfers uint8.buffer, then defer IDB write until after UI paints
+  const archiveBlob =
+    uint8.byteLength > 0 && uint8.byteLength <= ARCHIVE_CACHE_MAX_BYTES
+      ? new Blob([uint8 as unknown as BlobPart], { type: 'application/zip' })
+      : null;
 
-  return unzipBytes(uint8);
+  const extracted = await unzipBytes(uint8);
+
+  if (archiveBlob) {
+    setTimeout(() => {
+      void saveArchiveToIdb(cacheKey, archiveBlob);
+    }, 1200);
+  }
+
+  return extracted;
 }
 
 export const RepoProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -188,6 +240,8 @@ export const RepoProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // In-memory cache: full file content (avoid re-unzipping in the same session)
   const fileCache = useRef<Map<string, RepoFile[]>>(new Map());
+  // Deduplicate concurrent loads for the same commit (e.g. StrictMode double-mount or overlapping events)
+  const inFlightLoads = useRef<Map<string, Promise<RepoFile[]>>>(new Map());
 
   const loadRepo = useCallback(async (repoName: string): Promise<RepoInfo | null> => {
     setLoadingRepo(true);
@@ -225,12 +279,17 @@ export const RepoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return;
     }
 
-    // 2. IndexedDB or Storage download + unzip
+    // 2. IndexedDB or Storage download + unzip (deduplicated if already in-flight)
     setLoadingFiles(true);
     setFilesError(null);
     setFiles([]);
     try {
-      const repoFiles = await downloadAndUnzip(repoId, commit.commit_hash);
+      let pending = inFlightLoads.current.get(cacheKey);
+      if (!pending) {
+        pending = downloadAndUnzip(repoId, commit.commit_hash, commit.storage_mode);
+        inFlightLoads.current.set(cacheKey, pending);
+      }
+      const repoFiles = await pending;
       fileCache.current.set(cacheKey, repoFiles);
       setFiles(repoFiles);
       setActiveCommit(commit);
@@ -243,6 +302,7 @@ export const RepoProvider: React.FC<{ children: React.ReactNode }> = ({ children
           : msg,
       );
     } finally {
+      inFlightLoads.current.delete(cacheKey);
       setLoadingFiles(false);
     }
   }, []);

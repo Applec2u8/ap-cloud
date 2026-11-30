@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -59,20 +59,26 @@ const RepositoryPage: React.FC = () => {
 
   // Load on mount
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       let repo = repoInfo;
-      if (!repo || repo.name !== resolvedRepo) {
+      const repoChanged = !repo || repo.name !== resolvedRepo;
+      if (repoChanged) {
         repo = await loadRepo(resolvedRepo);
       }
-      if (!repo) return;
-      let commitList = commits;
+      if (cancelled || !repo) return;
+
+      let commitList = repoChanged ? [] : commits;
       if (commitList.length === 0) {
         commitList = await loadCommits(repo.id);
       }
-      // Always load files for the latest commit on mount (uses in-memory cache if already loaded)
+      if (cancelled) return;
+
+      // Always load files for the latest commit on mount (uses in-memory cache / in-flight dedup)
       if (commitList.length > 0) {
         await loadFiles(repo.id, commitList[0]);
       }
+      if (cancelled) return;
 
       // ── Track Repository View (throttled 30min via Edge Function to avoid 403) ──
       const trackKey = `ap_cloud_view_${repo.id}`;
@@ -91,6 +97,9 @@ const RepositoryPage: React.FC = () => {
           .catch(() => undefined);
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [resolvedRepo]);
 
   // Refresh commits & files when a background upload completes for this repo
@@ -208,7 +217,7 @@ const RepositoryPage: React.FC = () => {
     }
   };
 
-  const handleUploadSuccess = async () => {
+  const handleUploadSuccess = useCallback(async () => {
     if (!repoInfo) return;
     const commitList = await loadCommits(repoInfo.id);
     if (commitList.length > 0) {
@@ -216,13 +225,13 @@ const RepositoryPage: React.FC = () => {
       setActiveTab('files');
       setShowQuickSetup(false);
     }
-  };
+  }, [repoInfo, loadCommits, loadFiles]);
 
-  // All .md files sorted: README.md first, then others by path (only when content is loaded)
-  const mdFiles = useMemo(() => files
-    .filter((f): f is typeof f & { content: Uint8Array } =>
-      f.path.toLowerCase().endsWith('.md') && f.content !== undefined,
-    )
+  // Markdown file paths sorted: README.md first, then others by path.
+  // Content is decoded lazily — only when expanded — to avoid blocking Main Thread
+  // with TextDecoder().decode() on potentially dozens of .md files at mount time.
+  const mdFilePaths = useMemo(() => files
+    .filter(f => f.path.toLowerCase().endsWith('.md') && f.content !== undefined)
     .sort((a, b) => {
       const aIsReadme = a.path.toLowerCase() === 'readme.md';
       const bIsReadme = b.path.toLowerCase() === 'readme.md';
@@ -230,8 +239,45 @@ const RepositoryPage: React.FC = () => {
       if (bIsReadme) return 1;
       return a.path.localeCompare(b.path);
     })
-    .map(f => ({ path: f.path, content: new TextDecoder().decode(f.content) })),
+    .map(f => f.path),
   [files]);
+
+  // Lazily decoded markdown cache — decode only once per path, only when needed
+  const decodedMdCache = useRef<Map<string, string>>(new Map());
+  const [readyFilesRef, setReadyFilesRef] = useState<typeof files | null>(null);
+  const mdRenderReady = files.length > 0 && readyFilesRef === files;
+
+  // Reset cache and defer heavy ReactMarkdown parse by 1 paint frame when files change
+  // so FileExplorer and header buttons paint and respond immediately.
+  useEffect(() => {
+    decodedMdCache.current.clear();
+    if (files.length === 0) return;
+    let cancelled = false;
+    const rafId = requestAnimationFrame(() => {
+      setTimeout(() => {
+        if (!cancelled) setReadyFilesRef(files);
+      }, 0);
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+    };
+  }, [files]);
+
+  const getMdContent = useCallback((path: string): string => {
+    const cached = decodedMdCache.current.get(path);
+    if (cached !== undefined) return cached;
+    const file = files.find(f => f.path === path);
+    if (!file?.content) return '';
+    const decoded = new TextDecoder().decode(file.content);
+    decodedMdCache.current.set(path, decoded);
+    return decoded;
+  }, [files]);
+
+  // For backward compatibility: build mdFiles array only with paths that are expanded or README
+  const mdFiles = useMemo(() =>
+    mdFilePaths.map(path => ({ path, content: '' })),
+  [mdFilePaths]);
 
   const toggleMdFile = (path: string) => {
     const key = path.toLowerCase();
@@ -557,11 +603,11 @@ const RepositoryPage: React.FC = () => {
                                   }}
                                 >
                                   <div style={{ overflow: 'hidden' }}>
-                                    {isMounted(mdFile.path) ? (
+                                    {mdRenderReady && isMounted(mdFile.path) ? (
                                       <div className="p-4 sm:p-6 md:p-8 min-w-0 max-w-full">
                                         <div style={{ fontSize: '15px', lineHeight: '1.75' }}>
                                           <ReactMarkdown remarkPlugins={[remarkGfm]} components={mdComponents as never}>
-                                            {mdFile.content}
+                                            {getMdContent(mdFile.path)}
                                           </ReactMarkdown>
                                         </div>
                                       </div>

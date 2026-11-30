@@ -1,5 +1,5 @@
 import ignore from 'ignore';
-import { zip } from 'fflate';
+import { zipFilesInWorker, type WorkerZipProgress } from './archiveWorkerClient';
 
 export const DEFAULT_IGNORES = [
   'node_modules',
@@ -10,19 +10,43 @@ export const DEFAULT_IGNORES = [
   'package-lock.json',
 ];
 
-export const CHUNK_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB per chunk
+export const CHUNK_SIZE_BYTES = 5 * 1024 * 1024; // Legacy fallback chunk size
 export const DIRECT_UPLOAD_THRESHOLD_BYTES = 40 * 1024 * 1024; // <= 40 MB uploads directly in 1 request
+export const STORAGE_SINGLE_OBJECT_LIMIT_BYTES = 50 * 1024 * 1024; // 50 MB Supabase Storage single-object quota
+export const SAFE_CHUNK_CEILING_BYTES = 45 * 1024 * 1024; // 45 MB safe max per chunk (headroom under 50 MB quota)
+
+export interface FileSizeInfo {
+  path: string;
+  size: number;
+}
+
+export interface UploadFilesAnalysis {
+  validFiles: { path: string; file: File }[];
+  validFilesCount: number;
+  skippedFilesCount: number;
+  rawBytes: number;
+  largestFile: FileSizeInfo | null;
+  oversizedFiles: FileSizeInfo[];
+  estimatedChunkCount: number;
+}
+
+export interface ArchivePrepareProgress extends WorkerZipProgress {
+  percent: number;
+  estimatedChunks: number;
+}
 
 export interface PreparedUploadArchive {
   validFilesCount: number;
   skippedFilesCount: number;
   rawBytes: number;
+  largestFile: FileSizeInfo | null;
   zipData: Uint8Array;
   zipBytes: number;
   isDirect: boolean;
   chunkCount: number;
   chunkSizeBytes: number;
-  fileManifest: { path: string; size: number }[];
+  chunkSizes: number[];
+  planReason: string;
 }
 
 export function formatBytesToMb(bytes?: number | null, decimals = 2): string {
@@ -32,13 +56,68 @@ export function formatBytesToMb(bytes?: number | null, decimals = 2): string {
 }
 
 /**
- * Filters ignored files (DEFAULT_IGNORES + ap-cloud.json), compresses into ZIP,
- * and computes exact size & chunk plan so UI can preview before uploading.
+ * Computes how many proportional chunks are needed for an archive so every chunk
+ * stays safely under the 50 MB Storage single-object quota.
  */
-export async function prepareUploadArchive(
+export function computeChunkPlan(
+  archiveBytes: number,
+  rawBytes: number,
+  largestFile: FileSizeInfo | null,
+): {
+  isDirect: boolean;
+  chunkCount: number;
+  chunkSizeBytes: number;
+  chunkSizes: number[];
+  planReason: string;
+} {
+  const safeBytes = Math.max(0, archiveBytes);
+  if (safeBytes <= DIRECT_UPLOAD_THRESHOLD_BYTES) {
+    return {
+      isDirect: true,
+      chunkCount: 1,
+      chunkSizeBytes: safeBytes,
+      chunkSizes: [safeBytes],
+      planReason: `Single direct upload (${formatBytesToMb(safeBytes)} ≤ 40 MB threshold).`,
+    };
+  }
+
+  // Split proportionally so each chunk <= 45 MB (safely under 50 MB Storage limit).
+  // E.g. ~90 MB compressed (from ~100 MB raw) -> 2 chunks of ~45 MB each instead of 18 x 5 MB.
+  const chunkCount = Math.max(2, Math.ceil(safeBytes / SAFE_CHUNK_CEILING_BYTES));
+  const chunkSizeBytes = Math.ceil(safeBytes / chunkCount);
+  const chunkSizes: number[] = [];
+  let remaining = safeBytes;
+  for (let i = 0; i < chunkCount; i++) {
+    const size = i === chunkCount - 1 ? remaining : Math.min(chunkSizeBytes, remaining);
+    chunkSizes.push(size);
+    remaining -= size;
+  }
+
+  const largestNote = largestFile
+    ? `; largest file: ${formatBytesToMb(largestFile.size)}`
+    : '';
+  const planReason =
+    `Split into ${chunkCount} proportional chunks (~${formatBytesToMb(chunkSizeBytes)} each, under 50 MB quota; ` +
+    `total folder ${formatBytesToMb(rawBytes)} → ${formatBytesToMb(safeBytes)} ZIP${largestNote}).`;
+
+  return {
+    isDirect: false,
+    chunkCount,
+    chunkSizeBytes,
+    chunkSizes,
+    planReason,
+  };
+}
+
+/**
+ * Instant metadata-only inspection (0 file bytes read into RAM):
+ *  - Applies DEFAULT_IGNORES + optional ap-cloud.json rules
+ *  - Detects any single file > 50 MB
+ *  - Computes total raw MB and largest file
+ */
+export async function analyzeUploadFiles(
   files: { path: string; file: File }[],
-): Promise<PreparedUploadArchive> {
-  // 1. Parse optional ap-cloud.json
+): Promise<UploadFilesAnalysis> {
   const configEntry = files.find((f) => f.path === 'ap-cloud.json');
   let customIgnores: string[] = [];
   if (configEntry) {
@@ -50,52 +129,126 @@ export async function prepareUploadArchive(
     }
   }
 
-  // 2. Filter ignored files
   const ig = ignore().add(DEFAULT_IGNORES).add(customIgnores);
-  const validFiles = files.filter((f) => {
-    try {
-      return !ig.ignores(f.path);
-    } catch {
-      return true;
+  const validFiles: { path: string; file: File }[] = [];
+  let rawBytes = 0;
+  let largestFile: FileSizeInfo | null = null;
+  const oversizedFiles: FileSizeInfo[] = [];
+
+  for (let i = 0; i < files.length; i++) {
+    if (i > 0 && i % 500 === 0) {
+      await new Promise<void>((r) => setTimeout(r, 0));
     }
-  });
+    const f = files[i];
+    let ignored = false;
+    try {
+      ignored = ig.ignores(f.path);
+    } catch {
+      ignored = false;
+    }
+    if (ignored) continue;
+
+    validFiles.push(f);
+    const size = typeof f.file.size === 'number' ? f.file.size : 0;
+    rawBytes += size;
+    if (!largestFile || size > largestFile.size) {
+      largestFile = { path: f.path, size };
+    }
+    if (size > STORAGE_SINGLE_OBJECT_LIMIT_BYTES) {
+      oversizedFiles.push({ path: f.path, size });
+    }
+  }
 
   if (validFiles.length === 0) {
     throw new Error('No valid files after applying ignore rules.');
   }
 
-  // 3. Read bytes & build zip input
-  let rawBytes = 0;
-  const fileManifest: { path: string; size: number }[] = [];
-  const zipInput: Record<string, Uint8Array> = {};
-
-  await Promise.all(
-    validFiles.map(async (f) => {
-      const buf = await f.file.arrayBuffer();
-      zipInput[f.path] = new Uint8Array(buf);
-      rawBytes += f.file.size;
-      fileManifest.push({ path: f.path, size: f.file.size });
-    }),
-  );
-
-  // 4. Compress (level: 1 for fast zipping on large folders)
-  const zipData = await new Promise<Uint8Array>((resolve, reject) => {
-    zip(zipInput, { level: 1 }, (err, data) => (err ? reject(err) : resolve(data)));
-  });
-
-  const zipBytes = zipData.length;
-  const isDirect = zipBytes <= DIRECT_UPLOAD_THRESHOLD_BYTES;
-  const chunkCount = isDirect ? 1 : Math.ceil(zipBytes / CHUNK_SIZE_BYTES);
+  const estimatedChunkCount =
+    rawBytes <= DIRECT_UPLOAD_THRESHOLD_BYTES
+      ? 1
+      : Math.max(2, Math.ceil(rawBytes / SAFE_CHUNK_CEILING_BYTES));
 
   return {
+    validFiles,
     validFilesCount: validFiles.length,
     skippedFilesCount: Math.max(0, files.length - validFiles.length),
     rawBytes,
+    largestFile,
+    oversizedFiles,
+    estimatedChunkCount,
+  };
+}
+
+/**
+ * Formats a clear error message when one or more single files exceed the 50 MB quota.
+ */
+export function formatOversizedFilesError(oversizedFiles: FileSizeInfo[]): string {
+  const previewList = oversizedFiles
+    .slice(0, 3)
+    .map((f) => `"${f.path}" (${formatBytesToMb(f.size)})`)
+    .join(', ');
+  const more = oversizedFiles.length > 3 ? ` and ${oversizedFiles.length - 3} more` : '';
+  return (
+    `Single-file quota exceeded (50.00 MB max per file): ${previewList}${more}. ` +
+    `This single file is larger than the 50 MB limit and cannot be compressed/uploaded as a single object.`
+  );
+}
+
+/**
+ * Filters ignored files, checks the 50 MB per-file quota, compresses in a Web Worker,
+ * and computes a proportional chunk plan without blocking the Main Thread.
+ */
+export async function prepareUploadArchive(
+  files: { path: string; file: File }[],
+  options?: {
+    analysis?: UploadFilesAnalysis;
+    onProgress?: (progress: ArchivePrepareProgress) => void;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  },
+): Promise<PreparedUploadArchive> {
+  const analysis = options?.analysis ?? (await analyzeUploadFiles(files));
+
+  if (analysis.oversizedFiles.length > 0) {
+    throw new Error(formatOversizedFilesError(analysis.oversizedFiles));
+  }
+
+  const { zipData, rawBytes } = await zipFilesInWorker(analysis.validFiles, {
+    signal: options?.signal,
+    timeoutMs: options?.timeoutMs ?? 300_000,
+    onProgress: (p) => {
+      const percent =
+        p.totalBytes > 0
+          ? Math.min(100, Math.round((p.processedBytes / p.totalBytes) * 100))
+          : p.totalFiles > 0
+            ? Math.min(100, Math.round((p.processedFiles / p.totalFiles) * 100))
+            : 0;
+      const estimatedChunks =
+        p.compressedBytes <= DIRECT_UPLOAD_THRESHOLD_BYTES
+          ? analysis.estimatedChunkCount
+          : Math.max(2, Math.ceil(p.compressedBytes / SAFE_CHUNK_CEILING_BYTES));
+      options?.onProgress?.({
+        ...p,
+        percent,
+        estimatedChunks,
+      });
+    },
+  });
+
+  const zipBytes = zipData.byteLength;
+  const plan = computeChunkPlan(zipBytes, rawBytes, analysis.largestFile);
+
+  return {
+    validFilesCount: analysis.validFilesCount,
+    skippedFilesCount: analysis.skippedFilesCount,
+    rawBytes,
+    largestFile: analysis.largestFile,
     zipData,
     zipBytes,
-    isDirect,
-    chunkCount,
-    chunkSizeBytes: CHUNK_SIZE_BYTES,
-    fileManifest,
+    isDirect: plan.isDirect,
+    chunkCount: plan.chunkCount,
+    chunkSizeBytes: plan.chunkSizeBytes,
+    chunkSizes: plan.chunkSizes,
+    planReason: plan.planReason,
   };
 }

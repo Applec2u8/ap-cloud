@@ -32,11 +32,12 @@ export interface UploadTask {
   commitMessage: string;
   commitHash: string;
   fileCount: number;
-  fileManifest?: { path: string; size: number }[];
   totalBytes: number;
   totalChunks: number;
   uploadedChunks: number;
   storageMode?: CommitStorageMode;
+  /** Per-chunk byte sizes from the proportional plan. Used for chunk cutting during upload. */
+  chunkSizes?: number[];
   progress: number;
   status: UploadStatus;
   statusText: string;
@@ -80,12 +81,12 @@ async function getFreshAccessToken(): Promise<string> {
   const { data: sessionData } = await supabase.auth.getSession();
   const token = sessionData?.session?.access_token;
   if (!token) {
-    throw new Error('Not authenticated — please sign in as Admin again.');
+    throw new Error('Not authenticated â€” please sign in as Admin again.');
   }
   return token;
 }
 
-// ─── IndexedDB helpers for persisting zipData across refresh ──────────────────
+// â”€â”€â”€ IndexedDB helpers for persisting zipData across refresh â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function openUploadDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(IDB_NAME, 1);
@@ -102,10 +103,11 @@ function openUploadDb(): Promise<IDBDatabase> {
 
 async function saveZipToIdb(taskId: string, data: Uint8Array): Promise<void> {
   try {
+    const blob = new Blob([data as unknown as BlobPart], { type: 'application/zip' });
     const db = await openUploadDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, 'readwrite');
-      tx.objectStore(IDB_STORE).put(data, taskId);
+      tx.objectStore(IDB_STORE).put(blob, taskId);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -118,13 +120,17 @@ async function saveZipToIdb(taskId: string, data: Uint8Array): Promise<void> {
 async function loadZipFromIdb(taskId: string): Promise<Uint8Array | null> {
   try {
     const db = await openUploadDb();
-    const res = await new Promise<Uint8Array | null>((resolve, reject) => {
+    const res = await new Promise<Blob | Uint8Array | null>((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, 'readonly');
       const req = tx.objectStore(IDB_STORE).get(taskId);
-      req.onsuccess = () => resolve((req.result as Uint8Array) ?? null);
+      req.onsuccess = () => resolve((req.result as Blob | Uint8Array) ?? null);
       req.onerror = () => reject(req.error);
     });
     db.close();
+    if (!res) return null;
+    if (res instanceof Blob) {
+      return new Uint8Array(await res.arrayBuffer());
+    }
     return res;
   } catch (e) {
     console.warn('IndexedDB load failed:', e);
@@ -147,13 +153,25 @@ async function deleteZipFromIdb(taskId: string): Promise<void> {
   }
 }
 
+let lastLsWriteAt = 0;
+let lastLsStatus: UploadStatus | null = null;
+
 function saveTaskToStorage(task: UploadTask | null) {
   try {
     if (!task) {
+      lastLsWriteAt = 0;
+      lastLsStatus = null;
       localStorage.removeItem(LS_KEY);
-    } else {
-      localStorage.setItem(LS_KEY, JSON.stringify(task));
+      return;
     }
+    const now = Date.now();
+    const statusChanged = task.status !== lastLsStatus;
+    if (!statusChanged && now - lastLsWriteAt < 500) {
+      return;
+    }
+    lastLsWriteAt = now;
+    lastLsStatus = task.status;
+    localStorage.setItem(LS_KEY, JSON.stringify(task));
   } catch {
     // ignore quota errors
   }
@@ -215,11 +233,13 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   );
 
   const runChunkedPipeline = useCallback(
-    async (initialTask: UploadTask, zipData: Uint8Array, startFromChunk = 0) => {
+    async (initialTask: UploadTask, initialZipData: Uint8Array, startFromChunk = 0) => {
       const abortController = new AbortController();
       abortControllerRef.current = abortController;
 
       let currentUploaded = startFromChunk;
+      // Keep zipData alive throughout; individual chunk slices are created one at a time
+      const zipData: Uint8Array = initialZipData;
 
       try {
         const anonKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string;
@@ -250,6 +270,17 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
           const finalPath = `${repoId}/${commitHash}/source.zip`;
           const uploadUrl = `${supabaseUrl}/storage/v1/object/repo-storage/${finalPath}`;
+
+          // Yield so React paints the uploading state before creating Blob & starting fetch
+          await new Promise<void>((r) => setTimeout(r, 0));
+          if (abortController.signal.aborted) {
+            throw new DOMException('Upload cancelled by user', 'AbortError');
+          }
+
+          // Pass zipData directly into Blob (Blob constructor copies bytes without an extra slice() allocation)
+          const directBlob = new Blob([zipData as Uint8Array<ArrayBuffer>], {
+            type: 'application/zip',
+          });
           const res = await fetch(uploadUrl, {
             method: 'POST',
             headers: {
@@ -258,7 +289,7 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               'Content-Type': 'application/zip',
               'x-upsert': 'true',
             },
-            body: zipData as unknown as BodyInit,
+            body: directBlob,
             signal: abortController.signal,
           });
 
@@ -286,54 +317,125 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               : prev,
           );
         } else {
-          // 1B. Chunked upload (> 40 MB, 5 MB per chunk) with AbortSignal support
+          // 1B. Chunked upload (> 40 MB, proportional chunks) with AbortSignal support
+
+          const CHUNK_TIMEOUT_MS = 300_000; // 5 min per chunk attempt (supports up to 45 MB chunks)
+          const CHUNK_MAX_RETRIES = 3;
+          const CHUNK_RETRY_DELAY_MS = 2_000;
+
+          const uploadChunkWithRetry = async (
+            url: string,
+            headers: Record<string, string>,
+            chunkData: Blob,
+            userSignal: AbortSignal,
+          ): Promise<void> => {
+            let lastErr: Error | null = null;
+            for (let attempt = 0; attempt < CHUNK_MAX_RETRIES; attempt++) {
+              if (userSignal.aborted) {
+                throw new DOMException('Upload cancelled by user', 'AbortError');
+              }
+              if (attempt > 0) {
+                await new Promise<void>((r) => setTimeout(r, CHUNK_RETRY_DELAY_MS));
+              }
+              try {
+                const timeoutSignal = AbortSignal.timeout(CHUNK_TIMEOUT_MS);
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                const combined = (AbortSignal as any).any
+                  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                  ? (AbortSignal as any).any([userSignal, timeoutSignal])
+                  : userSignal;
+                const res = await fetch(url, {
+                  method: 'POST',
+                  headers,
+                  body: chunkData as BodyInit,
+                  signal: combined,
+                });
+                if (!res.ok) {
+                  const errText = await res.text().catch(() => '');
+                  let msg = errText;
+                  try {
+                    const j = JSON.parse(errText);
+                    msg = j.message || j.error || errText;
+                  } catch { /* ignore */ }
+                  lastErr = new Error(`Chunk upload failed (${res.status}): ${msg}`);
+                  continue; // retry
+                }
+                return; // success
+              } catch (err) {
+                if (err instanceof DOMException && err.name === 'AbortError' && userSignal.aborted) {
+                  throw err;
+                }
+                lastErr = err instanceof Error ? err : new Error(String(err));
+                // retry on timeout or network error
+              }
+            }
+            throw lastErr ?? new Error('Chunk upload failed after retries');
+          };
+
+          // Build cumulative byte offsets from proportional chunkSizes plan.
+          // Falls back to old fixed CHUNK_SIZE_BYTES if chunkSizes is missing (resume of old tasks).
+          const chunkSizesArr = initialTask.chunkSizes ?? [];
+          const chunkOffsets: number[] = [];
+          const zipTotalBytes = zipData.byteLength;
+          let cOff = 0;
+          for (let j = 0; j < totalChunks; j++) {
+            chunkOffsets.push(cOff);
+            cOff += chunkSizesArr[j] ?? CHUNK_SIZE_BYTES;
+          }
+
+          const totalMb = (totalBytes / (1024 * 1024)).toFixed(2);
+
           for (let i = startFromChunk; i < totalChunks; i++) {
             if (abortController.signal.aborted) {
               throw new DOMException('Upload cancelled by user', 'AbortError');
             }
 
-            const accessToken = await getFreshAccessToken();
+            // Compute byte range for this chunk
+            const start = chunkOffsets[i] ?? (i * CHUNK_SIZE_BYTES);
+            const end = i < totalChunks - 1
+              ? (chunkOffsets[i + 1] ?? (start + CHUNK_SIZE_BYTES))
+              : zipTotalBytes;
+
+            const chunkMb = ((end - start) / (1024 * 1024)).toFixed(2);
+            const currentPct = Math.round((i / totalChunks) * 85);
             updateTask((prev) =>
               prev
                 ? {
                     ...prev,
                     status: 'uploading',
-                    statusText: `Uploading chunk ${i + 1} / ${totalChunks} (5 MB each)...`,
+                    statusText: `Uploading chunk ${i + 1} / ${totalChunks} (${chunkMb} MB / ${totalMb} MB · ${currentPct}%)...`,
                     updatedAt: Date.now(),
                   }
                 : prev,
             );
 
-            const chunk = zipData.slice(
-              i * CHUNK_SIZE_BYTES,
-              Math.min((i + 1) * CHUNK_SIZE_BYTES, totalBytes),
-            );
             const chunkPath = `${repoId}/${commitHash}/chunks/part-${i}`;
             const uploadUrl = `${supabaseUrl}/storage/v1/object/repo-storage/${chunkPath}`;
 
-            const res = await fetch(uploadUrl, {
-              method: 'POST',
-              headers: {
+            // Yield so React paints the updated chunk status before creating chunk Blob
+            await new Promise<void>((r) => setTimeout(r, 0));
+            if (abortController.signal.aborted) {
+              throw new DOMException('Upload cancelled by user', 'AbortError');
+            }
+
+            // subarray() is a zero-copy view; Blob constructor internally copies bytes.
+            // This avoids a synchronous 25+ MB memcopy on the main thread before each upload.
+            const chunkView = zipData.subarray(start, end) as Uint8Array<ArrayBuffer>;
+            const chunkBlob = new Blob([chunkView], { type: 'application/octet-stream' });
+
+            const accessToken = await getFreshAccessToken();
+
+            await uploadChunkWithRetry(
+              uploadUrl,
+              {
                 apikey: anonKey,
                 Authorization: `Bearer ${accessToken}`,
                 'Content-Type': 'application/octet-stream',
                 'x-upsert': 'true',
               },
-              body: chunk,
-              signal: abortController.signal,
-            });
-
-            if (!res.ok) {
-              const errText = await res.text().catch(() => '');
-              let msg = errText;
-              try {
-                const j = JSON.parse(errText);
-                msg = j.message || j.error || errText;
-              } catch {
-                // ignore
-              }
-              throw new Error(`Chunk ${i + 1}/${totalChunks} failed (${res.status}): ${msg}`);
-            }
+              chunkBlob,
+              abortController.signal,
+            );
 
             currentUploaded = i + 1;
             const pct = Math.round((currentUploaded / totalChunks) * 85);
@@ -348,6 +450,9 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                   }
                 : prev,
             );
+
+            // Yield to event loop so browser paints progress & handles Cancel cleanly
+            await new Promise<void>((r) => setTimeout(r, 0));
           }
 
           if (abortController.signal.aborted) {
@@ -641,6 +746,7 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         totalBytes: preparedArchive?.zipBytes ?? 0,
         totalChunks: preparedArchive?.chunkCount ?? 0,
         uploadedChunks: 0,
+        chunkSizes: preparedArchive?.chunkSizes,
         storageMode: preparedArchive ? (preparedArchive.isDirect ? 'direct' : 'merged') : undefined,
         progress: 0,
         status: 'preparing',
@@ -673,19 +779,41 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           repoId: repoData.id,
           commitHash,
           fileCount: archive.validFilesCount,
-          fileManifest: archive.fileManifest,
           totalBytes: archive.zipBytes,
           totalChunks: archive.chunkCount,
+          chunkSizes: archive.chunkSizes,
           storageMode: archive.isDirect ? 'direct' : 'merged',
           status: 'uploading',
           statusText: archive.isDirect
             ? `Uploading single archive (${(archive.zipBytes / (1024 * 1024)).toFixed(2)} MB)...`
-            : `Uploading chunk 1 / ${archive.chunkCount} (5 MB each)...`,
+            : `Uploading chunk 1 / ${archive.chunkCount} (~${(archive.chunkSizeBytes / (1024 * 1024)).toFixed(2)} MB each)...`,
           updatedAt: Date.now(),
         };
 
-        await saveZipToIdb(tempId, archive.zipData);
         updateTask(readyTask);
+        // Yield a paint frame so UI updates & Cancel button is responsive before network/IDB work
+        await new Promise<void>((resolve) => {
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => setTimeout(resolve, 0));
+          } else {
+            setTimeout(resolve, 0);
+          }
+        });
+
+        if (abortController.signal.aborted) {
+          throw new DOMException('Upload cancelled by user', 'AbortError');
+        }
+
+        // Only persist small archives (<= 10 MB) to IndexedDB to avoid 30-40 MB Blob IPC stalls on Main Thread
+        if (archive.zipBytes <= 10 * 1024 * 1024) {
+          void saveZipToIdb(tempId, archive.zipData);
+        }
+
+        // Yield another frame so progress bar + status text renders before the pipeline starts
+        await new Promise<void>((r) => setTimeout(r, 0));
+        if (abortController.signal.aborted) {
+          throw new DOMException('Upload cancelled by user', 'AbortError');
+        }
 
         await runChunkedPipeline(readyTask, archive.zipData, 0);
       } catch (err: unknown) {
