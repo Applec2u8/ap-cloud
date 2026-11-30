@@ -341,6 +341,229 @@ CREATE INDEX IF NOT EXISTS idx_release_views_created
 
 
 -- ══════════════════════════════════════════════════════════════════════════════
+-- 7B. Device Tokens & Admin Access Control (DB-Managed)
+-- ══════════════════════════════════════════════════════════════════════════════
+-- Global admin route policy:
+--   'allow_all'             -> /cloud-admin is accessible to all non-blocked browsers (default)
+--   'device_token_required' -> /cloud-admin is 404 unless browser's device_tokens.admin_access = true
+--   'locked'                -> /cloud-admin is 404 for all browsers
+CREATE TABLE IF NOT EXISTS public.app_access_settings (
+    id                TEXT PRIMARY KEY DEFAULT 'default',
+    admin_access_mode TEXT NOT NULL DEFAULT 'allow_all'
+                      CHECK (admin_access_mode IN ('allow_all', 'device_token_required', 'locked')),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+INSERT INTO public.app_access_settings (id, admin_access_mode)
+VALUES ('default', 'allow_all')
+ON CONFLICT (id) DO NOTHING;
+
+-- One row per unique browser device_token (registered once per browser; re-created if deleted from DB)
+CREATE TABLE IF NOT EXISTS public.device_tokens (
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    device_token TEXT NOT NULL UNIQUE,
+    token_name   TEXT NOT NULL,
+    device_type  TEXT,
+    device_name  TEXT,
+    browser      TEXT,
+    os           TEXT,
+    user_agent   TEXT,
+    admin_access BOOLEAN NOT NULL DEFAULT false,
+    is_blocked   BOOLEAN NOT NULL DEFAULT true,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Ensure existing tables also adopt is_blocked = true as default for new devices
+ALTER TABLE public.device_tokens
+    ALTER COLUMN is_blocked SET DEFAULT true;
+
+CREATE INDEX IF NOT EXISTS idx_device_tokens_token
+    ON public.device_tokens(device_token);
+
+CREATE INDEX IF NOT EXISTS idx_device_tokens_created
+    ON public.device_tokens(created_at DESC);
+
+-- Sequential numbering for unique token_name (e.g. "Chrome 158 · Windows PC #1", "#2", ...)
+CREATE SEQUENCE IF NOT EXISTS public.device_token_seq START WITH 1 INCREMENT BY 1;
+
+DO $$
+DECLARE
+    v_count BIGINT;
+BEGIN
+    SELECT COUNT(*) INTO v_count FROM public.device_tokens;
+    IF v_count > 0 THEN
+        PERFORM setval('public.device_token_seq', GREATEST(v_count, currval_safe) , true)
+        FROM (SELECT COALESCE((SELECT last_value FROM public.device_token_seq WHERE is_called), 0) AS currval_safe) s;
+    END IF;
+END $$;
+
+-- Idempotent registration & DB-existence check RPC:
+--   - If device_token exists in DB → returns existing row (no duplicate, preserves admin_access & is_blocked)
+--   - If device_token is missing from DB (first visit OR row deleted) → inserts with is_blocked = true, admin_access = false,
+--     and assigns a unique sequential "#N" suffix to token_name.
+DROP FUNCTION IF EXISTS public.register_device_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT);
+
+CREATE OR REPLACE FUNCTION public.register_device_token(
+    p_device_token TEXT,
+    p_token_name   TEXT,
+    p_device_type  TEXT DEFAULT NULL,
+    p_device_name  TEXT DEFAULT NULL,
+    p_browser      TEXT DEFAULT NULL,
+    p_os           TEXT DEFAULT NULL,
+    p_user_agent   TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+    device_token TEXT,
+    token_name   TEXT,
+    admin_access BOOLEAN,
+    is_blocked   BOOLEAN,
+    created_new  BOOLEAN
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_token      TEXT;
+    v_base_name  TEXT;
+    v_seq        BIGINT;
+    v_final_name TEXT;
+    v_existing   RECORD;
+BEGIN
+    v_token := NULLIF(trim(COALESCE(p_device_token, '')), '');
+    IF v_token IS NULL THEN
+        RETURN;
+    END IF;
+
+    -- 1. Check if this device_token already exists in DB
+    SELECT dt.device_token, dt.token_name, dt.admin_access, dt.is_blocked
+      INTO v_existing
+      FROM public.device_tokens dt
+     WHERE dt.device_token = v_token
+     LIMIT 1;
+
+    IF FOUND THEN
+        RETURN QUERY SELECT
+            v_existing.device_token,
+            v_existing.token_name,
+            v_existing.admin_access,
+            v_existing.is_blocked,
+            false;
+        RETURN;
+    END IF;
+
+    -- 2. Not found in DB (brand-new browser OR row was deleted) → generate a fresh token + sequential name
+    v_token := COALESCE(NULLIF(v_token, ''), gen_random_uuid()::TEXT);
+    -- Always mint a fresh UUID when the old token is not in DB so deleted rows get a clean new identity
+    IF p_device_token IS NOT NULL AND length(trim(p_device_token)) > 0 THEN
+        v_token := gen_random_uuid()::TEXT;
+    END IF;
+    v_base_name := COALESCE(NULLIF(regexp_replace(trim(COALESCE(p_token_name, '')), '\s+#\d+$', ''), ''), 'Unknown Browser');
+    v_seq := nextval('public.device_token_seq');
+    v_final_name := v_base_name || ' #' || v_seq::TEXT;
+
+    INSERT INTO public.device_tokens (
+        device_token,
+        token_name,
+        device_type,
+        device_name,
+        browser,
+        os,
+        user_agent,
+        admin_access,
+        is_blocked
+    )
+    VALUES (
+        v_token,
+        v_final_name,
+        p_device_type,
+        p_device_name,
+        p_browser,
+        p_os,
+        p_user_agent,
+        false,
+        true
+    )
+    ON CONFLICT (device_token) DO NOTHING;
+
+    SELECT dt.device_token, dt.token_name, dt.admin_access, dt.is_blocked
+      INTO v_existing
+      FROM public.device_tokens dt
+     WHERE dt.device_token = v_token
+     LIMIT 1;
+
+    IF FOUND THEN
+        RETURN QUERY SELECT
+            v_existing.device_token,
+            v_existing.token_name,
+            v_existing.admin_access,
+            v_existing.is_blocked,
+            true;
+    END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.register_device_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) FROM public;
+GRANT EXECUTE ON FUNCTION public.register_device_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
+
+-- Admin access check RPC (used by /cloud-admin gate without exposing other devices' tokens)
+CREATE OR REPLACE FUNCTION public.check_admin_access(p_device_token TEXT DEFAULT NULL)
+RETURNS TABLE (
+    allowed      BOOLEAN,
+    mode         TEXT,
+    token_found  BOOLEAN,
+    admin_access BOOLEAN,
+    is_blocked   BOOLEAN
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_mode        TEXT := 'allow_all';
+    v_token_found BOOLEAN := false;
+    v_admin       BOOLEAN := false;
+    v_blocked     BOOLEAN := false;
+BEGIN
+    SELECT s.admin_access_mode
+      INTO v_mode
+      FROM public.app_access_settings s
+     WHERE s.id = 'default'
+     LIMIT 1;
+
+    v_mode := COALESCE(v_mode, 'allow_all');
+
+    IF p_device_token IS NOT NULL AND length(trim(p_device_token)) > 0 THEN
+        SELECT true, dt.admin_access, dt.is_blocked
+          INTO v_token_found, v_admin, v_blocked
+          FROM public.device_tokens dt
+         WHERE dt.device_token = trim(p_device_token)
+         LIMIT 1;
+
+        v_token_found := COALESCE(v_token_found, false);
+        v_admin := COALESCE(v_admin, false);
+        v_blocked := COALESCE(v_blocked, false);
+    END IF;
+
+    RETURN QUERY SELECT
+        CASE
+            WHEN v_blocked THEN false
+            WHEN v_mode = 'locked' THEN false
+            WHEN v_mode = 'device_token_required' THEN (v_token_found AND v_admin)
+            ELSE true
+        END AS allowed,
+        v_mode,
+        v_token_found,
+        v_admin,
+        v_blocked;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.check_admin_access(TEXT) FROM public;
+GRANT EXECUTE ON FUNCTION public.check_admin_access(TEXT) TO anon, authenticated;
+
+
+-- ══════════════════════════════════════════════════════════════════════════════
 -- 8. Storage Buckets
 -- ══════════════════════════════════════════════════════════════════════════════
 INSERT INTO storage.buckets (id, name, public)
@@ -682,3 +905,35 @@ CREATE POLICY "alias-jsons: authenticated delete"
     ON storage.objects FOR DELETE
     TO authenticated
     USING (bucket_id = 'alias-jsons');
+
+-- ── 9.9 device_tokens & app_access_settings ───────────────────────────────────
+ALTER TABLE public.app_access_settings ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "app_access_settings: public read"          ON public.app_access_settings;
+DROP POLICY IF EXISTS "app_access_settings: authenticated write"  ON public.app_access_settings;
+
+CREATE POLICY "app_access_settings: public read"
+    ON public.app_access_settings FOR SELECT
+    USING (true);
+
+CREATE POLICY "app_access_settings: authenticated write"
+    ON public.app_access_settings FOR ALL
+    TO authenticated
+    USING (true)
+    WITH CHECK (true);
+
+ALTER TABLE public.device_tokens ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "device_tokens: anon insert"          ON public.device_tokens;
+DROP POLICY IF EXISTS "device_tokens: authenticated manage" ON public.device_tokens;
+
+CREATE POLICY "device_tokens: anon insert"
+    ON public.device_tokens FOR INSERT
+    TO anon, authenticated
+    WITH CHECK (true);
+
+CREATE POLICY "device_tokens: authenticated manage"
+    ON public.device_tokens FOR ALL
+    TO authenticated
+    USING (true)
+    WITH CHECK (true);

@@ -2,19 +2,21 @@ import React from 'react';
 import { Link } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Home } from 'lucide-react';
+import DeviceTokenBadge from '../components/DeviceTokenBadge';
 
 const NotFoundPage: React.FC = () => {
   return (
-    <div className="flex min-h-screen flex-col">
+    <div className="flex min-h-screen flex-col bg-background text-foreground">
       {/* Navbar */}
       <nav className="sticky top-0 z-50 border-b border-white/20 bg-white/5 backdrop-blur-lg dark:border-white/10 dark:bg-black/20 shadow-sm">
-        <div className="mx-auto flex h-16 max-w-5xl items-center px-6">
-          <Link to="/" className="flex items-center gap-2.5 font-bold text-foreground no-underline">
+        <div className="mx-auto flex h-16 max-w-5xl items-center justify-between gap-3 px-4 sm:px-6">
+          <Link to="/" className="flex shrink-0 items-center gap-2.5 font-bold text-foreground no-underline">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-blue-700 text-sm">
               ☁️
             </div>
             AP-Cloud
           </Link>
+          <DeviceTokenBadge />
         </div>
       </nav>
 

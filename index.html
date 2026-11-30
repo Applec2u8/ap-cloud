@@ -26,6 +26,23 @@
   <meta name="description"
     content="AP-Cloud — Mini cloud system for distributing installer files. Secure uploads and fast downloads powered by Supabase." />
   <meta name="robots" content="index, follow" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('ap_cloud_theme');
+        var root = document.documentElement;
+        root.classList.remove('dark');
+        if (saved === 'dark') {
+          root.classList.add('dark');
+          root.removeAttribute('data-theme');
+        } else if (saved === 'light') {
+          root.removeAttribute('data-theme');
+        } else {
+          root.setAttribute('data-theme', 'liquid-glass');
+        }
+      } catch (e) {}
+    })();
+  </script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link

@@ -3,8 +3,9 @@ import { Link } from 'react-router-dom';
 import { supabase } from '../supabaseClient';
 import type { Release } from '../supabaseClient';
 import ThemeSwitcher from '../components/ThemeSwitcher';
+import DeviceTokenBadge from '../components/DeviceTokenBadge';
 import { parseUA } from '../lib/uaParser';
-import { Search, Cloud, LayoutGrid, Info, ArrowUpRight, Package, Users2, Globe, MessageCircle, Share2, Download, Check, Star, FolderGit2 } from 'lucide-react';
+import { Search, Cloud, LayoutGrid, Info, ArrowUpRight, Package, Users2, Globe, MessageCircle, Share2, Download, Check, Star, FolderGit2, ChevronDown, X } from 'lucide-react';
 
 type ReleaseWithRepo = Release & {
   repositories?: { id: string; name: string } | null;
@@ -48,6 +49,12 @@ const PublicPage: React.FC = () => {
   const [query, setQuery] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [contactOpen, setContactOpen] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+
+  const toggleGroup = (groupKey: string) => {
+    setExpandedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+  };
 
   const copyToClipboard = async (text: string, id: string) => {
     await navigator.clipboard.writeText(text);
@@ -99,10 +106,13 @@ const PublicPage: React.FC = () => {
       });
   }, []);
 
-  // Close bottom sheet on Escape key
+  // Close bottom sheet or mobile search on Escape key
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setContactOpen(false);
+      if (e.key === 'Escape') {
+        setContactOpen(false);
+        setMobileSearchOpen(false);
+      }
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
@@ -143,7 +153,7 @@ const PublicPage: React.FC = () => {
   return (
     <div className="flex min-h-screen flex-col bg-background text-foreground">
       {/* ── Header ── */}
-      <header className="flex h-[72px] items-center gap-3 border-b border-border/50 bg-background/95 px-4 backdrop-blur-lg dark:border-white/10 dark:bg-black/20 sm:gap-6 sm:px-7 shadow-sm">
+      <header className="sticky top-0 z-40 flex h-[72px] items-center gap-2 border-b border-border/50 bg-background/95 px-3.5 backdrop-blur-lg dark:border-white/10 dark:bg-black/20 sm:gap-5 sm:px-7 shadow-sm">
         <Link
           to="/"
           className="flex shrink-0 items-center gap-2.5 text-[1.1rem] font-semibold text-foreground no-underline"
@@ -154,8 +164,8 @@ const PublicPage: React.FC = () => {
           <span className="hidden sm:inline">AP-Cloud</span>
         </Link>
 
-        {/* Search */}
-        <label className="flex flex-1 min-w-0 items-center gap-2 rounded-xl bg-muted px-3 py-2 sm:gap-3 sm:px-4 sm:py-2.5 max-w-[640px] cursor-text">
+        {/* Desktop Search */}
+        <label className="hidden sm:flex flex-1 min-w-0 items-center gap-3 rounded-xl bg-muted px-4 py-2.5 max-w-[640px] cursor-text">
           <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
           <input
             aria-label="Search releases"
@@ -164,15 +174,60 @@ const PublicPage: React.FC = () => {
             onChange={(e) => setQuery(e.target.value)}
             className="flex-1 min-w-0 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
           />
-          <span className="hidden text-xs text-muted-foreground sm:inline">⌘ K</span>
+          <span className="text-xs text-muted-foreground">⌘ K</span>
         </label>
 
-        <div className="ml-auto flex shrink-0 items-center gap-2 sm:gap-3">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-3">
+          <DeviceTokenBadge />
           <ThemeSwitcher />
+          {/* Mobile Search trigger at the end of the flex row */}
+          <button
+            type="button"
+            onClick={() => setMobileSearchOpen(true)}
+            aria-label="Open search"
+            className="sm:hidden grid h-8 w-8 shrink-0 place-items-center rounded-xl border border-border/70 bg-muted/60 text-foreground transition hover:bg-muted dark:border-white/15 dark:bg-white/[0.06]"
+          >
+            <Search className="h-4 w-4" />
+          </button>
           <span className="hidden h-8 w-8 place-items-center rounded-full bg-blue-100 text-xs font-bold text-blue-700 dark:bg-blue-900/40 dark:text-blue-300 sm:grid">
             AP
           </span>
         </div>
+
+        {/* Mobile Expanded Search Overlay */}
+        {mobileSearchOpen && (
+          <div className="sm:hidden absolute inset-0 z-30 flex items-center gap-2 bg-background/98 px-3.5 backdrop-blur-lg dark:bg-[#0b1020]/98">
+            <label className="flex flex-1 min-w-0 items-center gap-2 rounded-xl border border-border/70 bg-muted px-3 py-2 cursor-text dark:border-white/15">
+              <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
+              <input
+                autoFocus
+                aria-label="Search releases"
+                placeholder="Search releases..."
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                className="flex-1 min-w-0 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery('')}
+                  aria-label="Clear search"
+                  className="text-muted-foreground hover:text-foreground"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </label>
+            <button
+              type="button"
+              onClick={() => setMobileSearchOpen(false)}
+              aria-label="Close search"
+              className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-border/70 bg-muted/60 text-foreground transition hover:bg-muted dark:border-white/15 dark:bg-white/[0.06]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
       </header>
 
       {/* ── Body ── */}
@@ -254,204 +309,258 @@ const PublicPage: React.FC = () => {
             </div>
           ) : (
             <div className="mt-4 flex flex-col gap-6">
-              {groupedReleases.map((group) => (
-                <section
-                  key={group.key}
-                  aria-label={`Repository ${group.repoName}`}
-                  className="rounded-2xl border border-border/70 bg-card/60 shadow-sm overflow-hidden dark:border-white/10"
-                >
-                  {/* ── Repository Group Header ── */}
-                  <div className="flex items-center justify-between gap-3 border-b border-border/60 bg-muted/40 px-4 py-3 dark:border-white/10 dark:bg-white/[0.03]">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-blue-500/10 text-blue-500 border border-blue-500/20">
-                        <FolderGit2 className="h-4 w-4" />
-                      </span>
-                      {group.hasLinkedRepo ? (
+              {groupedReleases.map((group) => {
+                // Pick the release marked is_latest first, or fall back to the newest release
+                const primaryRelease =
+                  group.releases.find((r) => r.is_latest) ?? group.releases[0];
+                const olderReleases = group.releases.filter(
+                  (r) => r.id !== primaryRelease?.id,
+                );
+                const hasOlder = olderReleases.length > 0;
+                const isSearching = query.trim().length > 0;
+                const isExpanded = hasOlder && (isSearching || Boolean(expandedGroups[group.key]));
+                const visibleReleases = isExpanded
+                  ? [primaryRelease, ...olderReleases]
+                  : primaryRelease
+                    ? [primaryRelease]
+                    : [];
+
+                const renderReleaseRow = (release: ReleaseWithRepo) => {
+                  const shareUrl = `${window.location.origin}/download/${release.version}`;
+                  const downloadUrl = release.public_url || `${window.location.origin}/download/${release.version}`;
+                  const repoLabel = release.repositories?.name || group.repoName;
+
+                  return (
+                    <div key={release.id}>
+                      {/* ────────────────────────────────────────
+                          MOBILE card (< sm)
+                      ──────────────────────────────────────── */}
+                      <div className="sm:hidden p-4 transition hover:bg-accent/30">
+                        {/* Card header: clickable area → navigate to detail page */}
                         <Link
-                          to={`/repo/ap-cloud/${group.repoName}`}
-                          className="truncate text-sm font-bold text-foreground hover:text-blue-500 transition-colors no-underline"
+                          to={`/download/${release.version}`}
+                          className="flex items-center gap-3 mb-3 no-underline"
+                          onClick={() => trackReleaseView(release)}
                         >
-                          {group.repoName}
+                          <span className="grid h-11 w-11 flex-shrink-0 place-items-center rounded-xl bg-blue-50 text-2xl border border-blue-100/60 dark:bg-blue-950/40 dark:border-blue-900/30">
+                            {getFileIcon(release.filename)}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-bold text-foreground text-base leading-tight truncate">
+                                {release.app_name}
+                              </span>
+                              {release.is_latest && (
+                                <span className="inline-flex flex-shrink-0 items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
+                                  <Star className="h-3 w-3 fill-amber-500 text-amber-500" />
+                                  Latest
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
+                              {release.filename}
+                            </p>
+                            <p className="mt-1 flex items-center gap-1 text-[11px] text-muted-foreground/80">
+                              <FolderGit2 className="h-3 w-3 text-blue-500/80 shrink-0" />
+                              <span className="truncate">Repo: <strong className="font-medium text-foreground/80">{repoLabel}</strong></span>
+                            </p>
+                          </div>
+                          <ArrowUpRight className="h-4 w-4 flex-shrink-0 text-blue-500/60" />
                         </Link>
+
+                        {/* Labeled info rows */}
+                        <Link to={`/download/${release.version}`}>
+                          <div className="mb-4 grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 rounded-lg border border-border/60 bg-muted/40 px-3 py-3 text-sm">
+                            <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wide self-center">Version</span>
+                            <span className="font-bold text-blue-600 dark:text-blue-400">v{release.version}</span>
+
+                            <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wide self-center">Size</span>
+                            <span className="text-foreground">{formatSize(release.size)}</span>
+
+                            <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wide self-center">Date</span>
+                            <span className="text-foreground">{formatDate(release.created_at)}</span>
+                          </div>
+                        </Link>
+
+                        {/* Action buttons */}
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              copyToClipboard(shareUrl, `share-${release.id}`);
+                            }}
+                            className="flex flex-1 items-center justify-center gap-2 rounded-lg border border-border bg-background py-2 text-sm text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                            title="Copy Share URL"
+                          >
+                            {copiedId === `share-${release.id}` ? (
+                              <><Check className="h-4 w-4 text-emerald-500" /><span className="text-emerald-600 font-medium">Copied!</span></>
+                            ) : (
+                              <><Share2 className="h-4 w-4" /><span>Share</span></>
+                            )}
+                          </button>
+                          <a
+                            href={downloadUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              trackDownload(release);
+                            }}
+                            className="flex flex-[2] items-center justify-center gap-2 rounded-lg bg-blue-600 py-2 text-sm font-semibold text-white transition hover:bg-blue-700"
+                            title="Download File"
+                          >
+                            <Download className="h-4 w-4" />
+                            Download
+                          </a>
+                        </div>
+                      </div>
+
+                      {/* ────────────────────────────────────────
+                          DESKTOP table row (sm+)
+                      ──────────────────────────────────────── */}
+                      <Link
+                        to={`/download/${release.version}`}
+                        className="hidden sm:grid grid-cols-[2fr_1fr_1fr_1fr_auto] items-center gap-x-4 px-4 py-3.5 text-sm text-muted-foreground no-underline transition hover:bg-accent/50 cursor-pointer"
+                        onClick={() => trackReleaseView(release)}
+                      >
+                        {/* App name + filename + repo label */}
+                        <div className="flex min-w-0 items-center gap-3">
+                          <span className="grid h-10 w-10 flex-shrink-0 place-items-center rounded-lg bg-blue-50 text-xl border border-blue-100/50 dark:bg-blue-950/40 dark:border-blue-900/30">
+                            {getFileIcon(release.filename)}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="truncate font-semibold text-foreground">{release.app_name}</span>
+                              {release.is_latest && (
+                                <span className="inline-flex flex-shrink-0 items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
+                                  <Star className="h-3 w-3 fill-amber-500 text-amber-500" />
+                                  Latest
+                                </span>
+                              )}
+                            </div>
+                            <p className="truncate font-mono text-[11px] text-muted-foreground">{release.filename}</p>
+                            <p className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground/80">
+                              <FolderGit2 className="h-3 w-3 text-blue-500/80 shrink-0" />
+                              <span className="truncate">
+                                Repository: <span className="font-medium text-foreground/80">{repoLabel}</span>
+                              </span>
+                            </p>
+                          </div>
+                        </div>
+
+                        <span className="font-semibold text-blue-600 dark:text-blue-400">v{release.version}</span>
+                        <span>{formatSize(release.size)}</span>
+                        <span className="text-xs">{formatDate(release.created_at)}</span>
+
+                        <div className="flex items-center gap-2" onClick={(e) => e.preventDefault()}>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              copyToClipboard(shareUrl, `share-${release.id}`);
+                            }}
+                            className="flex h-8 w-8 items-center justify-center rounded-md border border-border bg-background text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                            title="Copy Share URL"
+                          >
+                            {copiedId === `share-${release.id}` ? (
+                              <Check className="h-4 w-4 text-emerald-500" />
+                            ) : (
+                              <Share2 className="h-4 w-4" />
+                            )}
+                          </button>
+                          <a
+                            href={downloadUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              trackDownload(release);
+                            }}
+                            className="flex h-8 w-8 items-center justify-center rounded-md bg-blue-600 text-white transition hover:bg-blue-700"
+                            title="Download File"
+                          >
+                            <Download className="h-4 w-4" />
+                          </a>
+                        </div>
+                      </Link>
+                    </div>
+                  );
+                };
+
+                return (
+                  <section
+                    key={group.key}
+                    aria-label={`Repository ${group.repoName}`}
+                    className="rounded-2xl border border-border/70 bg-card/60 shadow-sm overflow-hidden dark:border-white/10"
+                  >
+                    {/* ── Repository Group Header ── */}
+                    <div className="flex items-center justify-between gap-3 border-b border-border/60 bg-muted/40 px-4 py-3 dark:border-white/10 dark:bg-white/[0.03]">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-blue-500/10 text-blue-500 border border-blue-500/20">
+                          <FolderGit2 className="h-4 w-4" />
+                        </span>
+                        {group.hasLinkedRepo ? (
+                          <Link
+                            to={`/repo/ap-cloud/${group.repoName}`}
+                            className="truncate text-sm font-bold text-foreground hover:text-blue-500 transition-colors no-underline"
+                          >
+                            {group.repoName}
+                          </Link>
+                        ) : (
+                          <span className="truncate text-sm font-bold text-foreground">
+                            {group.repoName}
+                          </span>
+                        )}
+                      </div>
+                      {hasOlder ? (
+                        <button
+                          type="button"
+                          onClick={() => toggleGroup(group.key)}
+                          aria-expanded={isExpanded}
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border/60 bg-background/70 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground transition hover:bg-background hover:text-foreground dark:border-white/10 dark:bg-black/20 dark:hover:bg-white/10"
+                        >
+                          <span>
+                            {group.releases.length} {group.releases.length === 1 ? 'release' : 'releases'}
+                          </span>
+                          <ChevronDown
+                            className={`h-3 w-3 transition-transform duration-200 ${isExpanded ? 'rotate-180' : ''}`}
+                          />
+                        </button>
                       ) : (
-                        <span className="truncate text-sm font-bold text-foreground">
-                          {group.repoName}
+                        <span className="shrink-0 rounded-full border border-border/60 bg-background/70 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground dark:border-white/10 dark:bg-black/20">
+                          {group.releases.length} {group.releases.length === 1 ? 'release' : 'releases'}
                         </span>
                       )}
                     </div>
-                    <span className="shrink-0 rounded-full border border-border/60 bg-background/70 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground dark:border-white/10 dark:bg-black/20">
-                      {group.releases.length} {group.releases.length === 1 ? 'release' : 'releases'}
-                    </span>
-                  </div>
 
-                  {/* ── Releases inside this Repository ── */}
-                  <div className="flex flex-col divide-y divide-border/50 dark:divide-white/10">
-                    {group.releases.map((release) => {
-                      const shareUrl = `${window.location.origin}/download/${release.version}`;
-                      const downloadUrl = release.public_url || `${window.location.origin}/download/${release.version}`;
-                      const repoLabel = release.repositories?.name || group.repoName;
+                    {/* ── Releases inside this Repository (Latest first; older collapsed) ── */}
+                    <div className="flex flex-col divide-y divide-border/50 dark:divide-white/10">
+                      {visibleReleases.map((release) => renderReleaseRow(release))}
+                    </div>
 
-                      return (
-                        <div key={release.id}>
-
-                          {/* ────────────────────────────────────────
-                              MOBILE card (< sm)
-                          ──────────────────────────────────────── */}
-                          <div className="sm:hidden p-4 transition hover:bg-accent/30">
-                            {/* Card header: clickable area → navigate to detail page */}
-                            <Link
-                              to={`/download/${release.version}`}
-                              className="flex items-center gap-3 mb-3 no-underline"
-                              onClick={() => trackReleaseView(release)}
-                            >
-                              <span className="grid h-11 w-11 flex-shrink-0 place-items-center rounded-xl bg-blue-50 text-2xl border border-blue-100/60 dark:bg-blue-950/40 dark:border-blue-900/30">
-                                {getFileIcon(release.filename)}
-                              </span>
-                              <div className="min-w-0 flex-1">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="font-bold text-foreground text-base leading-tight truncate">
-                                    {release.app_name}
-                                  </span>
-                                  {release.is_latest && (
-                                    <span className="inline-flex flex-shrink-0 items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
-                                      <Star className="h-3 w-3 fill-amber-500 text-amber-500" />
-                                      Latest
-                                    </span>
-                                  )}
-                                </div>
-                                <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
-                                  {release.filename}
-                                </p>
-                                <p className="mt-1 flex items-center gap-1 text-[11px] text-muted-foreground/80">
-                                  <FolderGit2 className="h-3 w-3 text-blue-500/80 shrink-0" />
-                                  <span className="truncate">Repo: <strong className="font-medium text-foreground/80">{repoLabel}</strong></span>
-                                </p>
-                              </div>
-                              <ArrowUpRight className="h-4 w-4 flex-shrink-0 text-blue-500/60" />
-                            </Link>
-
-                            {/* Labeled info rows */}
-                            <Link to={`/download/${release.version}`}>
-                              <div className="mb-4 grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 rounded-lg border border-border/60 bg-muted/40 px-3 py-3 text-sm">
-                                <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wide self-center">Version</span>
-                                <span className="font-bold text-blue-600 dark:text-blue-400">v{release.version}</span>
-
-                                <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wide self-center">Size</span>
-                                <span className="text-foreground">{formatSize(release.size)}</span>
-
-                                <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wide self-center">Date</span>
-                                <span className="text-foreground">{formatDate(release.created_at)}</span>
-                              </div>
-                            </Link>
-
-                            {/* Action buttons */}
-                            <div className="flex items-center gap-2">
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  copyToClipboard(shareUrl, `share-${release.id}`);
-                                }}
-                                className="flex flex-1 items-center justify-center gap-2 rounded-lg border border-border bg-background py-2 text-sm text-muted-foreground transition hover:bg-muted hover:text-foreground"
-                                title="Copy Share URL"
-                              >
-                                {copiedId === `share-${release.id}` ? (
-                                  <><Check className="h-4 w-4 text-emerald-500" /><span className="text-emerald-600 font-medium">Copied!</span></>
-                                ) : (
-                                  <><Share2 className="h-4 w-4" /><span>Share</span></>
-                                )}
-                              </button>
-                              <a
-                                href={downloadUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  trackDownload(release);
-                                }}
-                                className="flex flex-[2] items-center justify-center gap-2 rounded-lg bg-blue-600 py-2 text-sm font-semibold text-white transition hover:bg-blue-700"
-                                title="Download File"
-                              >
-                                <Download className="h-4 w-4" />
-                                Download
-                              </a>
-                            </div>
-                          </div>
-
-                          {/* ────────────────────────────────────────
-                              DESKTOP table row (sm+)
-                          ──────────────────────────────────────── */}
-                          <Link
-                            to={`/download/${release.version}`}
-                            className="hidden sm:grid grid-cols-[2fr_1fr_1fr_1fr_auto] items-center gap-x-4 px-4 py-3.5 text-sm text-muted-foreground no-underline transition hover:bg-accent/50 cursor-pointer"
-                            onClick={() => trackReleaseView(release)}
-                          >
-                            {/* App name + filename + repo label */}
-                            <div className="flex min-w-0 items-center gap-3">
-                              <span className="grid h-10 w-10 flex-shrink-0 place-items-center rounded-lg bg-blue-50 text-xl border border-blue-100/50 dark:bg-blue-950/40 dark:border-blue-900/30">
-                                {getFileIcon(release.filename)}
-                              </span>
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2">
-                                  <span className="truncate font-semibold text-foreground">{release.app_name}</span>
-                                  {release.is_latest && (
-                                    <span className="inline-flex flex-shrink-0 items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
-                                      <Star className="h-3 w-3 fill-amber-500 text-amber-500" />
-                                      Latest
-                                    </span>
-                                  )}
-                                </div>
-                                <p className="truncate font-mono text-[11px] text-muted-foreground">{release.filename}</p>
-                                <p className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground/80">
-                                  <FolderGit2 className="h-3 w-3 text-blue-500/80 shrink-0" />
-                                  <span className="truncate">
-                                    Repository: <span className="font-medium text-foreground/80">{repoLabel}</span>
-                                  </span>
-                                </p>
-                              </div>
-                            </div>
-
-                            <span className="font-semibold text-blue-600 dark:text-blue-400">v{release.version}</span>
-                            <span>{formatSize(release.size)}</span>
-                            <span className="text-xs">{formatDate(release.created_at)}</span>
-
-                            <div className="flex items-center gap-2" onClick={(e) => e.preventDefault()}>
-                              <button
-                                onClick={(e) => {
-                                  e.preventDefault();
-                                  e.stopPropagation();
-                                  copyToClipboard(shareUrl, `share-${release.id}`);
-                                }}
-                                className="flex h-8 w-8 items-center justify-center rounded-md border border-border bg-background text-muted-foreground transition hover:bg-muted hover:text-foreground"
-                                title="Copy Share URL"
-                              >
-                                {copiedId === `share-${release.id}` ? (
-                                  <Check className="h-4 w-4 text-emerald-500" />
-                                ) : (
-                                  <Share2 className="h-4 w-4" />
-                                )}
-                              </button>
-                              <a
-                                href={downloadUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  trackDownload(release);
-                                }}
-                                className="flex h-8 w-8 items-center justify-center rounded-md bg-blue-600 text-white transition hover:bg-blue-700"
-                                title="Download File"
-                              >
-                                <Download className="h-4 w-4" />
-                              </a>
-                            </div>
-                          </Link>
-
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-              ))}
+                    {/* ── Expand / Collapse Older Releases Toggle ── */}
+                    {hasOlder && !isSearching && (
+                      <button
+                        type="button"
+                        onClick={() => toggleGroup(group.key)}
+                        aria-expanded={isExpanded}
+                        className="flex w-full items-center justify-center gap-2 border-t border-border/50 bg-muted/25 px-4 py-2.5 text-xs font-medium text-muted-foreground transition hover:bg-muted/50 hover:text-foreground dark:border-white/10 dark:bg-white/[0.02] dark:hover:bg-white/[0.05]"
+                      >
+                        <ChevronDown
+                          className={`h-3.5 w-3.5 transition-transform duration-200 ${isExpanded ? 'rotate-180' : ''}`}
+                        />
+                        <span>
+                          {isExpanded
+                            ? `Hide ${olderReleases.length} older ${olderReleases.length === 1 ? 'release' : 'releases'}`
+                            : `Show ${olderReleases.length} older ${olderReleases.length === 1 ? 'release' : 'releases'}`}
+                        </span>
+                      </button>
+                    )}
+                  </section>
+                );
+              })}
             </div>
           )}
 

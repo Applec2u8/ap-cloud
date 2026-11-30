@@ -1,4 +1,5 @@
 import React, { useState, useCallback, useEffect, useRef } from 'react';
+import { useLocation } from 'react-router-dom';
 import { supabase, supabaseUrl } from '../supabaseClient';
 import type { Release } from '../supabaseClient';
 import type { Session } from '@supabase/supabase-js';
@@ -8,6 +9,8 @@ import ReleaseCard from '../components/ReleaseCard';
 import ThemeSwitcher from '../components/ThemeSwitcher';
 import RepositoriesTab from '../components/RepositoriesTab';
 import AnalyticsTab from '../components/AnalyticsTab';
+import NotFoundPage from './NotFoundPage';
+import { checkAdminAccess, ensureDeviceTokenRegistered } from '../lib/deviceToken';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -870,25 +873,53 @@ const AdminPanel: React.FC = () => {
 
 // ─── Main Export ──────────────────────────────────────────────────────────────
 const AdminPage: React.FC = () => {
+  const location = useLocation();
   // null = still loading session, Session object = logged in, false = not logged in
   const [session, setSession] = useState<Session | null | false>(null);
+  // null = checking DB access policy, true = allowed, false = denied (render 404)
+  const [accessAllowed, setAccessAllowed] = useState<boolean | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
+
+    void (async () => {
+      const token = await ensureDeviceTokenRegistered();
+      const result = await checkAdminAccess(token);
+      if (!cancelled) {
+        setAccessAllowed(result.allowed);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [location.pathname]);
+
+  useEffect(() => {
+    let cancelled = false;
+
     // Check for existing session on mount (persisted in localStorage by Supabase)
     supabase.auth.getSession().then(({ data }) => {
-      setSession(data.session ?? false);
+      if (!cancelled) {
+        setSession(data.session ?? false);
+      }
     });
 
     // Listen for auth state changes (login / logout / token refresh)
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, newSession) => {
-      setSession(newSession ?? false);
+      if (!cancelled) {
+        setSession(newSession ?? false);
+      }
     });
 
-    return () => subscription.unsubscribe();
+    return () => {
+      cancelled = true;
+      subscription.unsubscribe();
+    };
   }, []);
 
-  // Still resolving session — show nothing to avoid Login flash
-  if (session === null) {
+  // Still resolving DB access policy or session — show spinner to avoid flash
+  if (accessAllowed === null || session === null) {
     return (
       <div className="flex min-h-screen items-center justify-center">
         <span className="spinner" style={{ width: 36, height: 36 }} />
@@ -896,6 +927,7 @@ const AdminPage: React.FC = () => {
     );
   }
 
+  if (!accessAllowed) return <NotFoundPage />;
   if (!session) return <AuthGate />;
   return <AdminPanel />;
 };
