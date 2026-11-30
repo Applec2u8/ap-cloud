@@ -197,8 +197,9 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
   };
 
   const isActive = currentPath === node.fullPath;
-  const folderPadding = 12 + depth * 20;
-  const filePadding   = 12 + depth * 20 + 20;
+  const folderPadding = `calc(var(--tree-base, 8px) + ${depth} * var(--tree-step, 10px))`;
+  const filePadding   = `calc(var(--tree-base, 8px) + ${depth} * var(--tree-step, 10px) + var(--tree-file-extra, 14px))`;
+  const guideMargin   = `calc(var(--tree-base, 8px) + ${depth} * var(--tree-step, 10px) + 6px)`;
   const saving = savingPaths.has(node.fullPath);
   const isPrivateForUser = !isAdmin && !effectivePublic;
 
@@ -214,10 +215,10 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
     return (
       <div>
         <div
-          className={`w-full flex items-center gap-1.5 py-[5px] text-sm transition-colors group text-left select-none rounded-sm
+          className={`w-full flex items-center justify-between gap-2 py-[5px] text-sm transition-colors group text-left select-none rounded-sm
             ${isPrivateForUser ? 'opacity-30' : (!effectivePublic && isAdmin ? 'opacity-60' : '')}
             ${isActive ? 'bg-blue-500/15 text-blue-400' : 'hover:bg-muted/50'}`}
-          style={{ paddingLeft: `${folderPadding}px`, paddingRight: '8px' }}
+          style={{ paddingLeft: folderPadding, paddingRight: '10px' }}
         >
           {/* Expand/collapse button — always allowed (even private folders are explorable) */}
           <button
@@ -232,7 +233,7 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
             {open
               ? <FolderOpen className="h-4 w-4 text-blue-400 flex-shrink-0" />
               : <Folder className="h-4 w-4 text-blue-400 fill-blue-400/20 flex-shrink-0" />}
-            <span className={`font-medium truncate transition-colors ${isActive ? '' : 'group-hover:text-blue-300'}`}>
+            <span className={`font-medium whitespace-nowrap sm:truncate transition-colors ${isActive ? '' : 'group-hover:text-blue-300'}`}>
               {node.name}
             </span>
             {/* Private lock icon for non-admins */}
@@ -240,7 +241,7 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
           </button>
 
           {/* Right-side: item count badge + admin toggle */}
-          <div className="flex items-center gap-1.5 flex-shrink-0 ml-1">
+          <div className="flex items-center gap-1.5 flex-shrink-0 ml-2">
             {totalChildCount > 0 && (
               <span className="text-[9px] text-muted-foreground/60 font-mono bg-muted/50 border border-border/40 px-1 py-px rounded-full leading-none">
                 {totalChildCount}
@@ -265,7 +266,7 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
           <div className="overflow-hidden">
             <div
               className="border-l border-border/30"
-              style={{ marginLeft: `${folderPadding + 7}px` }}
+              style={{ marginLeft: guideMargin }}
             >
               {hasOpened && node.children.map(child => (
                 <TreeRow key={child.fullPath} node={child} {...childProps} />
@@ -280,10 +281,10 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
   // ── File row ──
   return (
     <div
-      className={`w-full flex items-center gap-1.5 py-[5px] text-sm transition-colors group text-left select-none rounded-sm
+      className={`w-full flex items-center justify-between gap-2 py-[5px] text-sm transition-colors group text-left select-none rounded-sm
         ${isPrivateForUser ? 'opacity-30' : (!effectivePublic && isAdmin ? 'opacity-60' : '')}
         ${isActive ? 'bg-blue-500/15 text-blue-400' : 'hover:bg-muted/50 text-foreground/90'}`}
-      style={{ paddingLeft: `${filePadding}px`, paddingRight: '8px' }}
+      style={{ paddingLeft: filePadding, paddingRight: '10px' }}
     >
       <button
         className={`flex items-center gap-2 min-w-0 flex-1 ${isPrivateForUser ? 'cursor-not-allowed' : ''}`}
@@ -291,28 +292,28 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
         title={isPrivateForUser ? 'This file is private' : undefined}
       >
         <span className="text-[13px] flex-shrink-0 leading-none">{fileIcon(node.name)}</span>
-        <span className={`truncate transition-colors ${isActive ? '' : (!isPrivateForUser ? 'group-hover:text-blue-300' : '')}`}>
+        <span className={`whitespace-nowrap sm:truncate transition-colors ${isActive ? '' : (!isPrivateForUser ? 'group-hover:text-blue-300' : '')}`}>
           {node.name}
         </span>
         {isPrivateForUser && <Lock className="h-3 w-3 text-orange-400/70 flex-shrink-0 ml-1" />}
       </button>
 
-      {node.size !== undefined && (
-        <span className="text-[11px] font-mono text-muted-foreground/70 flex-shrink-0 tabular-nums">
-          {formatNodeSize(node.size)}
-        </span>
-      )}
+      <div className="flex items-center gap-1.5 flex-shrink-0 ml-2">
+        {node.size !== undefined && (
+          <span className="text-[11px] font-mono text-muted-foreground/70 flex-shrink-0 tabular-nums whitespace-nowrap">
+            {formatNodeSize(node.size)}
+          </span>
+        )}
 
-      {isAdmin && (
-        <div className="flex-shrink-0 ml-1">
+        {isAdmin && (
           <VisibilityToggle
             path={node.fullPath}
             visibilityMap={visibilityMap}
             onToggle={onToggleVisibility}
             saving={saving}
           />
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 });
@@ -370,15 +371,17 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   };
 
   return (
-    <div className="py-1">
-      {tree.map(node => (
-        <TreeRow
-          key={node.fullPath}
-          node={node}
-          depth={0}
-          {...rowProps}
-        />
-      ))}
+    <div className="py-1 overflow-x-auto [--tree-base:8px] [--tree-step:10px] [--tree-file-extra:14px] sm:[--tree-base:12px] sm:[--tree-step:18px] sm:[--tree-file-extra:20px]">
+      <div className="min-w-full w-max sm:w-full">
+        {tree.map(node => (
+          <TreeRow
+            key={node.fullPath}
+            node={node}
+            depth={0}
+            {...rowProps}
+          />
+        ))}
+      </div>
     </div>
   );
 };

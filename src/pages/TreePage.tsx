@@ -116,8 +116,8 @@ const TreePage: React.FC = () => {
         </div>
       </nav>
 
-      <main className="flex-1 px-4 py-8 sm:px-6">
-        <div className="mx-auto max-w-5xl">
+      <main className="flex-1 px-3 sm:px-6 py-6 sm:py-8">
+        <div className="mx-auto max-w-6xl w-full">
 
           {/* Branch + meta row */}
           <div className="mb-5 flex items-center gap-3 flex-wrap">
