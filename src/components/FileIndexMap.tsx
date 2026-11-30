@@ -1,4 +1,4 @@
-import React, { useMemo, useState, useRef } from 'react';
+import React, { useMemo, useState, useRef, useEffect, useCallback } from 'react';
 import {
   ZoomIn, ZoomOut, RotateCcw, Folder, FileText, GitCommit, Lock,
   HardDrive, Layers, Hash, Search, Eye, Plus, Pencil, CheckCircle2, X,
@@ -13,6 +13,20 @@ interface FileIndexMapProps {
   initialMode?: 'all' | 'changes';
   allowModeSwitch?: boolean;
   heightClass?: string;
+}
+
+const MIN_SCALE = 0.4;
+const MAX_SCALE = 2.2;
+const DRAG_THRESHOLD_PX = 5;
+
+function clampScale(value: number): number {
+  return Math.min(MAX_SCALE, Math.max(MIN_SCALE, Number(value.toFixed(3))));
+}
+
+interface SafariGestureEvent extends Event {
+  scale: number;
+  clientX?: number;
+  clientY?: number;
 }
 
 function formatBytes(bytes: number): string {
@@ -46,6 +60,79 @@ const STATUS_STYLE: Record<
   },
 };
 
+const InspectorDetails: React.FC<{ file: CommitFileIndexEntry }> = ({ file }) => (
+  <div className="flex flex-col gap-2.5 text-xs">
+    <div className="rounded-lg border border-border/60 bg-background/60 p-3">
+      <p className="font-semibold text-sm break-all">{file.file_name}</p>
+      <p className="font-mono text-[11px] text-muted-foreground break-all mt-0.5">
+        {file.path}
+      </p>
+    </div>
+
+    <div className="grid grid-cols-2 gap-2">
+      <div className="rounded-lg border border-border/50 bg-background/40 p-2.5">
+        <span className="text-[10px] text-muted-foreground block">Status</span>
+        <span
+          className={`inline-block mt-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+            STATUS_STYLE[file.status].badge
+          }`}
+        >
+          {STATUS_STYLE[file.status].label}
+        </span>
+      </div>
+      <div className="rounded-lg border border-border/50 bg-background/40 p-2.5">
+        <span className="text-[10px] text-muted-foreground block">Size</span>
+        <span className="font-mono font-semibold mt-1 block">
+          {formatBytes(file.size_bytes)}
+        </span>
+      </div>
+    </div>
+
+    <div className="rounded-lg border border-border/50 bg-background/40 p-2.5 space-y-1.5">
+      <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+        <GitCommit className="h-3 w-3" /> Origin Commit
+      </div>
+      <code className="block font-mono text-[11px] text-blue-400">
+        {file.origin_commit_hash}
+      </code>
+    </div>
+
+    <div className="rounded-lg border border-border/50 bg-background/40 p-2.5 space-y-1">
+      <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+        <Hash className="h-3 w-3" /> Content Hash (SHA-256)
+      </div>
+      <code className="block font-mono text-[10px] text-muted-foreground break-all">
+        {file.content_hash}
+      </code>
+    </div>
+
+    <div className="rounded-lg border border-border/50 bg-background/40 p-2.5 space-y-1">
+      <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+        <HardDrive className="h-3 w-3" /> Storage Source ({file.storage_source})
+      </div>
+      <code className="block font-mono text-[10px] text-muted-foreground break-all">
+        {file.storage_path}
+      </code>
+    </div>
+
+    <div className="rounded-lg border border-border/50 bg-background/40 p-2.5 flex items-center justify-between">
+      <span className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+        <Eye className="h-3 w-3" /> Visibility
+      </span>
+      <Badge
+        variant="outline"
+        className={
+          file.visibility === 'private'
+            ? 'text-orange-400 border-orange-500/30 bg-orange-500/10 text-[10px]'
+            : 'text-emerald-400 border-emerald-500/30 bg-emerald-500/10 text-[10px]'
+        }
+      >
+        {file.visibility}
+      </Badge>
+    </div>
+  </div>
+);
+
 const FileIndexMap: React.FC<FileIndexMapProps> = ({
   index,
   isAdmin,
@@ -60,12 +147,54 @@ const FileIndexMap: React.FC<FileIndexMapProps> = ({
   // Pan & Zoom state
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
-  const draggingRef = useRef<{ active: boolean; startX: number; startY: number; origX: number; origY: number }>({
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+  const scaleRef = useRef(1);
+  const panRef = useRef({ x: 0, y: 0 });
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const dragStateRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    captured: boolean;
+  }>({
     active: false,
     startX: 0,
     startY: 0,
     origX: 0,
     origY: 0,
+    captured: false,
+  });
+  const pinchStateRef = useRef<{
+    active: boolean;
+    initialDist: number;
+    initialScale: number;
+    worldMidX: number;
+    worldMidY: number;
+  }>({
+    active: false,
+    initialDist: 0,
+    initialScale: 1,
+    worldMidX: 0,
+    worldMidY: 0,
+  });
+  const gestureStartScaleRef = useRef(1);
+  const didDragRef = useRef(false);
+  const folderScrollRef = useRef<{
+    active: boolean;
+    el: HTMLElement | null;
+    startX: number;
+    startY: number;
+    startScrollTop: number;
+    captured: boolean;
+  }>({
+    active: false,
+    el: null,
+    startX: 0,
+    startY: 0,
+    startScrollTop: 0,
+    captured: false,
   });
 
   // Filter out private entries for non-admins
@@ -108,40 +237,282 @@ const FileIndexMap: React.FC<FileIndexMapProps> = ({
     return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
   }, [visibleEntries]);
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    // Only pan when dragging background/canvas, not interactive buttons
-    if ((e.target as HTMLElement).closest('button, input')) return;
-    draggingRef.current = {
-      active: true,
-      startX: e.clientX,
-      startY: e.clientY,
-      origX: pan.x,
-      origY: pan.y,
+  const applyZoomAtPoint = useCallback((nextScaleRaw: number, clientX: number, clientY: number) => {
+    const el = canvasRef.current;
+    const prevScale = scaleRef.current;
+    const nextScale = clampScale(nextScaleRaw);
+    if (nextScale === prevScale) return;
+
+    const prevPan = panRef.current;
+    let nextPan = prevPan;
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      const localX = clientX - rect.left;
+      const localY = clientY - rect.top;
+      const ratio = nextScale / prevScale;
+      nextPan = {
+        x: localX - (localX - prevPan.x) * ratio,
+        y: localY - (localY - prevPan.y) * ratio,
+      };
+    }
+
+    scaleRef.current = nextScale;
+    panRef.current = nextPan;
+    setScale(nextScale);
+    setPan(nextPan);
+  }, []);
+
+  const zoomByStep = useCallback(
+    (delta: number) => {
+      const el = canvasRef.current;
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        applyZoomAtPoint(
+          scaleRef.current + delta,
+          rect.left + rect.width / 2,
+          rect.top + rect.height / 2,
+        );
+      } else {
+        const nextScale = clampScale(scaleRef.current + delta);
+        scaleRef.current = nextScale;
+        setScale(nextScale);
+      }
+    },
+    [applyZoomAtPoint],
+  );
+
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+
+    const onNativeWheel = (e: WheelEvent) => {
+      // Trackpad two-finger pinch (Chrome/Edge/Firefox) sets ctrlKey=true; Cmd+Wheel sets metaKey=true.
+      // Must be non-passive so e.preventDefault() stops the browser from zooming the whole page.
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        e.stopPropagation();
+
+        const rawDelta = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+        const clampedDelta = Math.max(-120, Math.min(120, rawDelta));
+        const sensitivity = Math.abs(clampedDelta) < 30 ? 0.008 : 0.0015;
+        const factor = Math.exp(-clampedDelta * sensitivity);
+
+        applyZoomAtPoint(scaleRef.current * factor, e.clientX, e.clientY);
+      }
     };
-    e.currentTarget.setPointerCapture(e.pointerId);
+
+    const onGestureStart = (e: Event) => {
+      e.preventDefault();
+      gestureStartScaleRef.current = scaleRef.current;
+    };
+
+    const onGestureChange = (e: Event) => {
+      e.preventDefault();
+      const ge = e as SafariGestureEvent;
+      if (typeof ge.scale === 'number' && Number.isFinite(ge.scale) && ge.scale > 0) {
+        const rect = el.getBoundingClientRect();
+        const cx = typeof ge.clientX === 'number' ? ge.clientX : rect.left + rect.width / 2;
+        const cy = typeof ge.clientY === 'number' ? ge.clientY : rect.top + rect.height / 2;
+        applyZoomAtPoint(gestureStartScaleRef.current * ge.scale, cx, cy);
+      }
+    };
+
+    const onGestureEnd = (e: Event) => {
+      e.preventDefault();
+    };
+
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    el.addEventListener('gesturestart', onGestureStart, { passive: false });
+    el.addEventListener('gesturechange', onGestureChange, { passive: false });
+    el.addEventListener('gestureend', onGestureEnd, { passive: false });
+
+    return () => {
+      el.removeEventListener('wheel', onNativeWheel);
+      el.removeEventListener('gesturestart', onGestureStart);
+      el.removeEventListener('gesturechange', onGestureChange);
+      el.removeEventListener('gestureend', onGestureEnd);
+    };
+  }, [applyZoomAtPoint]);
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('input, textarea, select')) return;
+
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (activePointersRef.current.size === 1) {
+      didDragRef.current = false;
+      pinchStateRef.current.active = false;
+      folderScrollRef.current.active = false;
+
+      const scrollArea = (e.target as HTMLElement).closest('[data-folder-scroll]') as HTMLElement | null;
+      if (scrollArea && scrollArea.scrollHeight > scrollArea.clientHeight && e.pointerType !== 'mouse') {
+        dragStateRef.current.active = false;
+        folderScrollRef.current = {
+          active: true,
+          el: scrollArea,
+          startX: e.clientX,
+          startY: e.clientY,
+          startScrollTop: scrollArea.scrollTop,
+          captured: false,
+        };
+        return;
+      }
+
+      const isInteractiveButton = Boolean((e.target as HTMLElement).closest('button'));
+      let captured = false;
+      if (!isInteractiveButton) {
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          captured = true;
+        } catch {
+          captured = false;
+        }
+      }
+      dragStateRef.current = {
+        active: true,
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: panRef.current.x,
+        origY: panRef.current.y,
+        captured,
+      };
+    } else if (activePointersRef.current.size >= 2) {
+      didDragRef.current = true;
+      dragStateRef.current.active = false;
+      folderScrollRef.current.active = false;
+      const pts = Array.from(activePointersRef.current.values());
+      const p1 = pts[0];
+      const p2 = pts[1];
+      const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      const rect = e.currentTarget.getBoundingClientRect();
+      const midX = (p1.x + p2.x) / 2 - rect.left;
+      const midY = (p1.y + p2.y) / 2 - rect.top;
+      const curScale = scaleRef.current;
+      const curPan = panRef.current;
+      pinchStateRef.current = {
+        active: true,
+        initialDist: Math.max(dist, 1),
+        initialScale: curScale,
+        worldMidX: (midX - curPan.x) / curScale,
+        worldMidY: (midY - curPan.y) / curScale,
+      };
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!draggingRef.current.active) return;
-    setPan({
-      x: draggingRef.current.origX + (e.clientX - draggingRef.current.startX),
-      y: draggingRef.current.origY + (e.clientY - draggingRef.current.startY),
-    });
+    if (!activePointersRef.current.has(e.pointerId)) return;
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pinchStateRef.current.active && activePointersRef.current.size >= 2) {
+      const pts = Array.from(activePointersRef.current.values());
+      const p1 = pts[0];
+      const p2 = pts[1];
+      const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      const nextScale = clampScale(
+        pinchStateRef.current.initialScale * (dist / pinchStateRef.current.initialDist),
+      );
+      const rect = e.currentTarget.getBoundingClientRect();
+      const currMidX = (p1.x + p2.x) / 2 - rect.left;
+      const currMidY = (p1.y + p2.y) / 2 - rect.top;
+      const nextPan = {
+        x: currMidX - pinchStateRef.current.worldMidX * nextScale,
+        y: currMidY - pinchStateRef.current.worldMidY * nextScale,
+      };
+
+      scaleRef.current = nextScale;
+      panRef.current = nextPan;
+      setScale(nextScale);
+      setPan(nextPan);
+      return;
+    }
+
+    if (folderScrollRef.current.active && activePointersRef.current.size === 1) {
+      const fs = folderScrollRef.current;
+      const dx = e.clientX - fs.startX;
+      const dy = e.clientY - fs.startY;
+      if (!didDragRef.current && Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
+        didDragRef.current = true;
+        if (!fs.captured) {
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+            fs.captured = true;
+          } catch {
+            // ignore if pointer already ended
+          }
+        }
+      }
+      if (didDragRef.current && fs.el) {
+        fs.el.scrollTop = fs.startScrollTop - dy / scaleRef.current;
+      }
+      return;
+    }
+
+    if (dragStateRef.current.active && activePointersRef.current.size === 1) {
+      const dx = e.clientX - dragStateRef.current.startX;
+      const dy = e.clientY - dragStateRef.current.startY;
+      if (!didDragRef.current && Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
+        didDragRef.current = true;
+        if (!dragStateRef.current.captured) {
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+            dragStateRef.current.captured = true;
+          } catch {
+            // ignore if pointer already ended
+          }
+        }
+      }
+      if (didDragRef.current || dragStateRef.current.captured) {
+        const nextPan = {
+          x: dragStateRef.current.origX + dx,
+          y: dragStateRef.current.origY + dy,
+        };
+        panRef.current = nextPan;
+        setPan(nextPan);
+      }
+    }
   };
 
-  const handlePointerUp = () => {
-    draggingRef.current.active = false;
-  };
+  const handlePointerUpOrCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    activePointersRef.current.delete(e.pointerId);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
 
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (e.ctrlKey || e.metaKey) {
-      e.preventDefault();
-      const delta = e.deltaY < 0 ? 0.12 : -0.12;
-      setScale((s) => Math.min(2.2, Math.max(0.4, Number((s + delta).toFixed(2)))));
+    if (activePointersRef.current.size === 1) {
+      pinchStateRef.current.active = false;
+      folderScrollRef.current.active = false;
+      const remaining = Array.from(activePointersRef.current.values())[0];
+      dragStateRef.current = {
+        active: true,
+        startX: remaining.x,
+        startY: remaining.y,
+        origX: panRef.current.x,
+        origY: panRef.current.y,
+        captured: false,
+      };
+    } else if (activePointersRef.current.size === 0) {
+      pinchStateRef.current.active = false;
+      folderScrollRef.current.active = false;
+      folderScrollRef.current.captured = false;
+      folderScrollRef.current.el = null;
+      dragStateRef.current.active = false;
+      dragStateRef.current.captured = false;
+      if (didDragRef.current) {
+        window.setTimeout(() => {
+          didDragRef.current = false;
+        }, 0);
+      }
     }
   };
 
   const resetView = () => {
+    scaleRef.current = 1;
+    panRef.current = { x: 0, y: 0 };
     setScale(1);
     setPan({ x: 0, y: 0 });
   };
@@ -212,7 +583,7 @@ const FileIndexMap: React.FC<FileIndexMapProps> = ({
               size="sm"
               className="h-6 w-6 p-0"
               title="Zoom out"
-              onClick={() => setScale((s) => Math.max(0.4, Number((s - 0.15).toFixed(2))))}
+              onClick={() => zoomByStep(-0.15)}
             >
               <ZoomOut className="h-3.5 w-3.5" />
             </Button>
@@ -223,7 +594,7 @@ const FileIndexMap: React.FC<FileIndexMapProps> = ({
               size="sm"
               className="h-6 w-6 p-0"
               title="Zoom in"
-              onClick={() => setScale((s) => Math.min(2.2, Number((s + 0.15).toFixed(2))))}
+              onClick={() => zoomByStep(0.15)}
             >
               <ZoomIn className="h-3.5 w-3.5" />
             </Button>
@@ -244,19 +615,19 @@ const FileIndexMap: React.FC<FileIndexMapProps> = ({
       {/* Main split: Pan/Zoom Map Canvas + File Inspector */}
       <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_310px]">
         <div
-          className={`relative ${heightClass} overflow-hidden bg-[#0b0f17] cursor-grab active:cursor-grabbing select-none`}
+          ref={canvasRef}
+          className={`relative ${heightClass} overflow-hidden bg-[#0b0f17] cursor-grab active:cursor-grabbing select-none touch-none overscroll-contain`}
           style={{
             backgroundImage: 'radial-gradient(rgba(148,163,184,0.14) 1px, transparent 1px)',
             backgroundSize: '20px 20px',
           }}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-          onWheel={handleWheel}
+          onPointerUp={handlePointerUpOrCancel}
+          onPointerCancel={handlePointerUpOrCancel}
         >
           <div className="absolute top-3 left-3 z-10 rounded-md bg-black/50 backdrop-blur border border-white/10 px-2.5 py-1 text-[10px] text-muted-foreground pointer-events-none">
-            Drag to pan · Ctrl+Wheel or buttons to zoom · Click a file to inspect
+            Drag to pan · Pinch or Ctrl+Wheel to zoom · Click a file to inspect
           </div>
 
           <div
@@ -312,7 +683,10 @@ const FileIndexMap: React.FC<FileIndexMapProps> = ({
                         </span>
                       </div>
 
-                      <div className="flex flex-col gap-1 max-h-56 overflow-y-auto pr-1">
+                      <div
+                        data-folder-scroll="true"
+                        className="flex flex-col gap-1 max-h-56 overflow-y-auto overscroll-contain pr-1"
+                      >
                         {entries.map((entry) => {
                           const st = STATUS_STYLE[entry.status];
                           const isSelected = selectedFile?.path === entry.path;
@@ -320,7 +694,10 @@ const FileIndexMap: React.FC<FileIndexMapProps> = ({
                             <button
                               key={entry.path}
                               type="button"
-                              onClick={() => setSelectedFile(entry)}
+                              onClick={() => {
+                                if (didDragRef.current) return;
+                                setSelectedFile(entry);
+                              }}
                               className={`flex items-center justify-between gap-2 rounded-lg border px-2 py-1.5 text-left transition ${
                                 isSelected
                                   ? 'border-blue-500 bg-blue-500/15'
@@ -359,8 +736,8 @@ const FileIndexMap: React.FC<FileIndexMapProps> = ({
           </div>
         </div>
 
-        {/* File Inspector Sidebar */}
-        <div className="border-t lg:border-t-0 lg:border-l border-border/60 bg-muted/15 p-4 flex flex-col gap-3">
+        {/* File Inspector Sidebar (Desktop) */}
+        <div className="hidden lg:flex border-l border-border/60 bg-muted/15 p-4 flex-col gap-3">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
               Node Inspector
@@ -383,79 +760,40 @@ const FileIndexMap: React.FC<FileIndexMapProps> = ({
               <p>Click any file node on the map to inspect its size, origin commit, SHA-256 hash, storage source, and visibility.</p>
             </div>
           ) : (
-            <div className="flex flex-col gap-2.5 text-xs">
-              <div className="rounded-lg border border-border/60 bg-background/60 p-3">
-                <p className="font-semibold text-sm break-all">{selectedFile.file_name}</p>
-                <p className="font-mono text-[11px] text-muted-foreground break-all mt-0.5">
-                  {selectedFile.path}
-                </p>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div className="rounded-lg border border-border/50 bg-background/40 p-2.5">
-                  <span className="text-[10px] text-muted-foreground block">Status</span>
-                  <span
-                    className={`inline-block mt-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
-                      STATUS_STYLE[selectedFile.status].badge
-                    }`}
-                  >
-                    {STATUS_STYLE[selectedFile.status].label}
-                  </span>
-                </div>
-                <div className="rounded-lg border border-border/50 bg-background/40 p-2.5">
-                  <span className="text-[10px] text-muted-foreground block">Size</span>
-                  <span className="font-mono font-semibold mt-1 block">
-                    {formatBytes(selectedFile.size_bytes)}
-                  </span>
-                </div>
-              </div>
-
-              <div className="rounded-lg border border-border/50 bg-background/40 p-2.5 space-y-1.5">
-                <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-                  <GitCommit className="h-3 w-3" /> Origin Commit
-                </div>
-                <code className="block font-mono text-[11px] text-blue-400">
-                  {selectedFile.origin_commit_hash}
-                </code>
-              </div>
-
-              <div className="rounded-lg border border-border/50 bg-background/40 p-2.5 space-y-1">
-                <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-                  <Hash className="h-3 w-3" /> Content Hash (SHA-256)
-                </div>
-                <code className="block font-mono text-[10px] text-muted-foreground break-all">
-                  {selectedFile.content_hash}
-                </code>
-              </div>
-
-              <div className="rounded-lg border border-border/50 bg-background/40 p-2.5 space-y-1">
-                <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-                  <HardDrive className="h-3 w-3" /> Storage Source ({selectedFile.storage_source})
-                </div>
-                <code className="block font-mono text-[10px] text-muted-foreground break-all">
-                  {selectedFile.storage_path}
-                </code>
-              </div>
-
-              <div className="rounded-lg border border-border/50 bg-background/40 p-2.5 flex items-center justify-between">
-                <span className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-                  <Eye className="h-3 w-3" /> Visibility
-                </span>
-                <Badge
-                  variant="outline"
-                  className={
-                    selectedFile.visibility === 'private'
-                      ? 'text-orange-400 border-orange-500/30 bg-orange-500/10 text-[10px]'
-                      : 'text-emerald-400 border-emerald-500/30 bg-emerald-500/10 text-[10px]'
-                  }
-                >
-                  {selectedFile.visibility}
-                </Badge>
-              </div>
-            </div>
+            <InspectorDetails file={selectedFile} />
           )}
         </div>
       </div>
+
+      {/* File Inspector Slide-Up Bottom Sheet (Mobile) */}
+      {selectedFile && (
+        <div
+          className="lg:hidden fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-[2px]"
+          onClick={() => setSelectedFile(null)}
+        >
+          <div
+            className="ap-sheet-slide-up w-full max-w-lg rounded-t-2xl border-t border-x border-border/70 bg-card shadow-2xl p-4 pb-6 max-h-[82vh] overflow-y-auto overscroll-contain flex flex-col gap-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mx-auto w-10 h-1 rounded-full bg-muted-foreground/30 -mt-1 mb-0.5 shrink-0" />
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                Node Inspector
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedFile(null)}
+                className="rounded-md p-1 text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+                title="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <InspectorDetails file={selectedFile} />
+          </div>
+        </div>
+      )}
     </div>
   );
 };
