@@ -16,6 +16,7 @@ import {
   Zap, Link as LinkIcon, Globe, Lock, Code, Plus, Edit2, ShieldAlert
 } from 'lucide-react';
 import { useAdmin } from '../hooks/useAdmin';
+import { deleteReleaseStorageSafely } from '../lib/storageCleanup';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 const formatSize = (bytes: number) => {
@@ -591,9 +592,13 @@ const ReleasesPage: React.FC = () => {
 
   // ── Delete ───────────────────────────────────────────────────────────────────
   const handleDelete = async (id: string, filename: string, version: string, repoId: string) => {
-    if (!repoId) return;
-    const storagePath = `releases/${repoId}/${version}/${filename}`;
-    await supabase.storage.from('updates').remove([storagePath]);
+    const release = releases.find((r) => r.id === id) ?? {
+      id,
+      repository_id: repoId,
+      version,
+      filename,
+    };
+    await deleteReleaseStorageSafely(release, releases);
     await supabase.from('releases').delete().eq('id', id);
     setReleases(prev => prev.filter(r => r.id !== id));
     showAlert('success', 'Release deleted.');

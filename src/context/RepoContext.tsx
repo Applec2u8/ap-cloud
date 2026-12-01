@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useCallback, useRef } from 
 import { supabase } from '../supabaseClient';
 import { downloadRepoArchiveBytes } from '../lib/repoArchive';
 import { unzipBytesInWorker } from '../lib/archiveWorkerClient';
+import { fetchCommitFileIndex } from '../lib/fileIndex';
 
 export interface RepoFile {
   path: string;
@@ -171,8 +172,8 @@ function unzipBytes(uint8: Uint8Array): Promise<RepoFile[]> {
   return unzipBytesInWorker(uint8, true);
 }
 
-// ─── Download + unzip archive, with IndexedDB persistence across refresh ───────
-async function downloadAndUnzip(
+// ─── Download + unzip a single commit's own archive (with IndexedDB cache) ───
+async function downloadOwnArchiveFiles(
   repoId: string,
   commitHash: string,
   storageMode?: string | null,
@@ -226,6 +227,89 @@ async function downloadAndUnzip(
   }
 
   return extracted;
+}
+
+// ─── Download + assemble complete commit (own delta + inherited source_commit files) ─
+async function downloadAndUnzip(
+  repoId: string,
+  commitHash: string,
+  storageMode?: string | null,
+): Promise<RepoFile[]> {
+  const [ownFiles, fileIndex] = await Promise.all([
+    downloadOwnArchiveFiles(repoId, commitHash, storageMode),
+    fetchCommitFileIndex(repoId, commitHash).catch(() => null),
+  ]);
+
+  if (!fileIndex || !Array.isArray(fileIndex.files) || fileIndex.files.length === 0) {
+    return ownFiles;
+  }
+
+  const inheritedEntries = fileIndex.files.filter(
+    (entry) =>
+      entry.storage_source === 'source_commit' &&
+      Boolean(entry.origin_commit_hash) &&
+      entry.origin_commit_hash !== commitHash,
+  );
+
+  // Fast path: full commit or legacy commit with no inherited references
+  if (inheritedEntries.length === 0) {
+    return ownFiles;
+  }
+
+  const uniqueOrigins = Array.from(
+    new Set(inheritedEntries.map((entry) => entry.origin_commit_hash)),
+  );
+
+  const originMaps = new Map<string, Map<string, RepoFile>>();
+  await Promise.all(
+    uniqueOrigins.map(async (originHash) => {
+      try {
+        const originFiles = await downloadOwnArchiveFiles(repoId, originHash);
+        const byPath = new Map<string, RepoFile>();
+        for (const f of originFiles) {
+          byPath.set(f.path, f);
+        }
+        originMaps.set(originHash, byPath);
+      } catch {
+        // Ignore missing origin commit gracefully
+      }
+    }),
+  );
+
+  const ownByPath = new Map<string, RepoFile>();
+  for (const f of ownFiles) {
+    ownByPath.set(f.path, f);
+  }
+
+  const assembled: RepoFile[] = [];
+  const seenPaths = new Set<string>();
+
+  for (const entry of fileIndex.files) {
+    if (seenPaths.has(entry.path)) continue;
+    if (entry.storage_source === 'source_commit' && entry.origin_commit_hash) {
+      const inherited = originMaps.get(entry.origin_commit_hash)?.get(entry.path);
+      if (inherited) {
+        assembled.push(inherited);
+        seenPaths.add(entry.path);
+        continue;
+      }
+    }
+    const ownFile = ownByPath.get(entry.path);
+    if (ownFile) {
+      assembled.push(ownFile);
+      seenPaths.add(entry.path);
+    }
+  }
+
+  // Include any extra ownFiles not listed in index (defensive)
+  for (const f of ownFiles) {
+    if (!seenPaths.has(f.path)) {
+      assembled.push(f);
+      seenPaths.add(f.path);
+    }
+  }
+
+  return assembled;
 }
 
 export const RepoProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {

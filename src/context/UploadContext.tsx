@@ -14,6 +14,7 @@ import {
   type FileIndexDiffResult,
 } from '../lib/fileIndex';
 import type { VisibilityMap } from '../hooks/useFileVisibility';
+import { removeStoragePrefix, removeStoragePaths } from '../lib/storageCleanup';
 
 const LS_KEY = 'ap_cloud_upload_task_v1';
 const IDB_NAME = 'ap_cloud_upload_db';
@@ -233,19 +234,20 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     async (repoId: string, commitHash: string, chunkCount: number) => {
       if (!repoId || !commitHash) return;
       try {
-        const filesToRemove = [
-          `${repoId}/${commitHash}/source.zip`,
-          `${repoId}/${commitHash}/manifest.json`,
-          `${repoId}/${commitHash}/file-index.json`,
-          `${repoId}/${commitHash}/files.json`,
-          `${repoId}/${commitHash}/commit-meta.json`,
+        const prefix = `${repoId}/${commitHash}`;
+        await removeStoragePrefix('repo-storage', prefix);
+        // Also explicitly sweep expected chunk paths in case listing lags behind a cancelled upload
+        const explicitPaths = [
+          `${prefix}/source.zip`,
+          `${prefix}/manifest.json`,
+          `${prefix}/file-index.json`,
+          `${prefix}/files.json`,
+          `${prefix}/commit-meta.json`,
         ];
         for (let i = 0; i < Math.max(0, chunkCount); i++) {
-          filesToRemove.push(`${repoId}/${commitHash}/chunks/part-${i}`);
+          explicitPaths.push(`${prefix}/chunks/part-${i}`);
         }
-        for (let i = 0; i < filesToRemove.length; i += 50) {
-          await supabase.storage.from('repo-storage').remove(filesToRemove.slice(i, i + 50));
-        }
+        await removeStoragePaths('repo-storage', explicitPaths);
       } catch (err) {
         console.error('Failed to cleanup orphaned upload artifacts:', err);
       }
@@ -280,12 +282,12 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           updateTask((prev) =>
             prev
               ? {
-                  ...prev,
-                  status: 'uploading',
-                  statusText: `Uploading single archive (${sizeMb} MB)...`,
-                  progress: 25,
-                  updatedAt: Date.now(),
-                }
+                ...prev,
+                status: 'uploading',
+                statusText: `Uploading single archive (${sizeMb} MB)...`,
+                progress: 25,
+                updatedAt: Date.now(),
+              }
               : prev,
           );
 
@@ -330,11 +332,11 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           updateTask((prev) =>
             prev
               ? {
-                  ...prev,
-                  uploadedChunks: 1,
-                  progress: 90,
-                  updatedAt: Date.now(),
-                }
+                ...prev,
+                uploadedChunks: 1,
+                progress: 90,
+                updatedAt: Date.now(),
+              }
               : prev,
           );
         } else {
@@ -422,11 +424,11 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             updateTask((prev) =>
               prev
                 ? {
-                    ...prev,
-                    status: 'uploading',
-                    statusText: `Uploading chunk ${i + 1} / ${totalChunks} (${chunkMb} MB / ${totalMb} MB · ${currentPct}%)...`,
-                    updatedAt: Date.now(),
-                  }
+                  ...prev,
+                  status: 'uploading',
+                  statusText: `Uploading chunk ${i + 1} / ${totalChunks} (${chunkMb} MB / ${totalMb} MB · ${currentPct}%)...`,
+                  updatedAt: Date.now(),
+                }
                 : prev,
             );
 
@@ -464,11 +466,11 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             updateTask((prev) =>
               prev
                 ? {
-                    ...prev,
-                    uploadedChunks: currentUploaded,
-                    progress: pct,
-                    updatedAt: Date.now(),
-                  }
+                  ...prev,
+                  uploadedChunks: currentUploaded,
+                  progress: pct,
+                  updatedAt: Date.now(),
+                }
                 : prev,
             );
 
@@ -484,12 +486,12 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           updateTask((prev) =>
             prev
               ? {
-                  ...prev,
-                  status: 'merging',
-                  statusText: 'Merging chunks on server...',
-                  progress: 90,
-                  updatedAt: Date.now(),
-                }
+                ...prev,
+                status: 'merging',
+                statusText: 'Merging chunks on server...',
+                progress: 90,
+                updatedAt: Date.now(),
+              }
               : prev,
           );
 
@@ -529,13 +531,13 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               updateTask((prev) =>
                 prev
                   ? {
-                      ...prev,
-                      status: 'merging',
-                      statusText: 'Saving chunked manifest (>50 MB archive)...',
-                      progress: 93,
-                      storageMode: 'chunked',
-                      updatedAt: Date.now(),
-                    }
+                    ...prev,
+                    status: 'merging',
+                    statusText: 'Saving chunked manifest (>50 MB archive)...',
+                    progress: 93,
+                    storageMode: 'chunked',
+                    updatedAt: Date.now(),
+                  }
                   : prev,
               );
 
@@ -587,13 +589,13 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         updateTask((prev) =>
           prev
             ? {
-                ...prev,
-                status: 'committing',
-                statusText: 'Saving file index & recording commit...',
-                progress: 96,
-                storageMode: finalStorageMode,
-                updatedAt: Date.now(),
-              }
+              ...prev,
+              status: 'committing',
+              statusText: 'Saving file index & recording commit...',
+              progress: 96,
+              storageMode: finalStorageMode,
+              updatedAt: Date.now(),
+            }
             : prev,
         );
 
@@ -669,14 +671,14 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         updateTask((prev) =>
           prev
             ? {
-                ...prev,
-                status: 'completed',
-                statusText: 'Upload complete!',
-                progress: 100,
-                storageMode: finalStorageMode,
-                error: null,
-                updatedAt: Date.now(),
-              }
+              ...prev,
+              status: 'completed',
+              statusText: 'Upload complete!',
+              progress: 100,
+              storageMode: finalStorageMode,
+              error: null,
+              updatedAt: Date.now(),
+            }
             : prev,
         );
 
@@ -695,12 +697,12 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           updateTask((prev) =>
             prev
               ? {
-                  ...prev,
-                  status: 'cancelled',
-                  statusText: 'Cleaning up uploaded files...',
-                  error: 'Upload cancelled by user.',
-                  updatedAt: Date.now(),
-                }
+                ...prev,
+                status: 'cancelled',
+                statusText: 'Cleaning up uploaded files...',
+                error: 'Upload cancelled by user.',
+                updatedAt: Date.now(),
+              }
               : prev,
           );
           await cleanupOrphanedArtifacts(
@@ -712,11 +714,11 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           updateTask((prev) =>
             prev
               ? {
-                  ...prev,
-                  status: 'cancelled',
-                  statusText: 'Upload cancelled.',
-                  updatedAt: Date.now(),
-                }
+                ...prev,
+                status: 'cancelled',
+                statusText: 'Upload cancelled.',
+                updatedAt: Date.now(),
+              }
               : prev,
           );
         } else {
@@ -730,12 +732,12 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           updateTask((prev) =>
             prev
               ? {
-                  ...prev,
-                  status: 'error',
-                  statusText: 'Upload failed',
-                  error: msg,
-                  updatedAt: Date.now(),
-                }
+                ...prev,
+                status: 'error',
+                statusText: 'Upload failed',
+                error: msg,
+                updatedAt: Date.now(),
+              }
               : prev,
           );
         }
@@ -834,7 +836,14 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       updateTask(baseTask);
 
       try {
-        const archive = preparedArchive ?? (await prepareUploadArchive(files));
+        const archiveFiles =
+          !forceFullUpload && indexDiff?.hasPreviousIndex
+            ? [...indexDiff.addedFiles, ...indexDiff.modifiedFiles].map((item) => ({
+              path: item.path,
+              file: item.file,
+            }))
+            : files;
+        const archive = preparedArchive ?? (await prepareUploadArchive(archiveFiles));
 
         if (abortController.signal.aborted) {
           throw new DOMException('Upload cancelled by user', 'AbortError');
@@ -900,12 +909,12 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         updateTask((prev) =>
           prev
             ? {
-                ...prev,
-                status: isAbort ? 'cancelled' : 'error',
-                statusText: isAbort ? 'Upload cancelled.' : 'Upload failed',
-                error: isAbort ? 'Upload cancelled by user.' : msg,
-                updatedAt: Date.now(),
-              }
+              ...prev,
+              status: isAbort ? 'cancelled' : 'error',
+              statusText: isAbort ? 'Upload cancelled.' : 'Upload failed',
+              error: isAbort ? 'Upload cancelled by user.' : msg,
+              updatedAt: Date.now(),
+            }
             : prev,
         );
         abortControllerRef.current = null;
@@ -922,12 +931,12 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       updateTask((prev) =>
         prev
           ? {
-              ...prev,
-              status: 'cancelled',
-              statusText: 'Upload cancelled.',
-              error: 'Upload cancelled by user.',
-              updatedAt: Date.now(),
-            }
+            ...prev,
+            status: 'cancelled',
+            statusText: 'Upload cancelled.',
+            error: 'Upload cancelled by user.',
+            updatedAt: Date.now(),
+          }
           : prev,
       );
       if (stale.repoId && stale.commitHash) {

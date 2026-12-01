@@ -27,11 +27,11 @@
 //         Deletes any partial chunks/artifacts for that commit_hash without creating a commit.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.0';
-import { zipSync } from 'https://esm.sh/fflate@0.8.2';
+import { unzipSync, zipSync } from 'https://esm.sh/fflate@0.8.2';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'POST, PUT, DELETE, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
   'Access-Control-Allow-Headers':
     'Authorization, apikey, Content-Type, x-upload-token, x-commit-message, x-action, x-commit-hash, x-chunk-index, x-total-chunks, x-total-size, x-parent-commit, x-upload-mode',
   'Access-Control-Expose-Headers':
@@ -121,6 +121,7 @@ async function cleanupCommitArtifacts(
     const paths = new Set<string>([
       `${prefix}/source.zip`,
       `${prefix}/manifest.json`,
+      `${prefix}/file-index.json`,
       `${prefix}/files.json`,
       `${prefix}/commit-meta.json`,
     ]);
@@ -129,11 +130,18 @@ async function cleanupCommitArtifacts(
       paths.add(`${prefix}/chunks/part-${i}`);
     }
 
-    const { data: listed } = await supabase.storage.from(BUCKET).list(`${prefix}/chunks`, {
-      limit: 1000,
-    });
-    if (Array.isArray(listed)) {
-      for (const item of listed) {
+    const [{ data: rootListed }, { data: chunkListed }] = await Promise.all([
+      supabase.storage.from(BUCKET).list(prefix, { limit: 1000 }),
+      supabase.storage.from(BUCKET).list(`${prefix}/chunks`, { limit: 1000 }),
+    ]);
+
+    if (Array.isArray(rootListed)) {
+      for (const item of rootListed) {
+        if (item?.name && item.id !== null) paths.add(`${prefix}/${item.name}`);
+      }
+    }
+    if (Array.isArray(chunkListed)) {
+      for (const item of chunkListed) {
         if (item?.name) paths.add(`${prefix}/chunks/${item.name}`);
       }
     }
@@ -145,6 +153,140 @@ async function cleanupCommitArtifacts(
   } catch (err) {
     console.error('cleanupCommitArtifacts error:', err);
   }
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const buf =
+    bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? (bytes.buffer as ArrayBuffer)
+      : (bytes.slice().buffer as ArrayBuffer);
+  const digest = await crypto.subtle.digest('SHA-256', buf);
+  const arr = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < arr.length; i++) {
+    hex += arr[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+function isSha256Hex(val: unknown): val is string {
+  return typeof val === 'string' && /^[a-f0-9]{64}$/i.test(val.trim());
+}
+
+/**
+ * For <= 50 MB archives, computes SHA-256 for every entry so file-index.json
+ * matches web Manual Upload hashes 1:1. Non-fatal on error.
+ */
+async function computeZipEntrySha256Map(zipBytes: Uint8Array): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  try {
+    const unzipped = unzipSync(zipBytes);
+    for (const [name, content] of Object.entries(unzipped)) {
+      if (!name || name.endsWith('/')) continue;
+      map.set(name, await sha256Hex(content));
+    }
+  } catch {
+    // Non-fatal fallback to CRC32 if archive is too large or unusual
+  }
+  return map;
+}
+
+/**
+ * Reads the exact ZIP Central Directory across one or more chunks using the
+ * End of Central Directory (PK\x05\x06) record, capped safely at 8 MB.
+ */
+async function readChunkedZipCentralDirectory(
+  supabaseUrl: string,
+  supabaseServiceKey: string,
+  repoId: string,
+  commitHash: string,
+  chunkSizes: number[],
+): Promise<ParsedZipEntryMeta[]> {
+  if (!chunkSizes.length) return [];
+  const totalChunks = chunkSizes.length;
+  const totalArchiveSize = chunkSizes.reduce((s, n) => s + n, 0);
+  const lastIdx = totalChunks - 1;
+  const lastChunkUrl = `${supabaseUrl}/storage/v1/object/${BUCKET}/${repoId}/${commitHash}/chunks/part-${lastIdx}`;
+
+  // 1. Fetch tail (up to 65 KB) of last chunk to find EOCD (PK\x05\x06)
+  const tailSize = Math.min(65536, chunkSizes[lastIdx]);
+  const tailStart = Math.max(0, chunkSizes[lastIdx] - tailSize);
+  const eocdRes = await fetch(lastChunkUrl, {
+    headers: {
+      Authorization: `Bearer ${supabaseServiceKey}`,
+      apikey: supabaseServiceKey,
+      Range: `bytes=${tailStart}-${chunkSizes[lastIdx] - 1}`,
+    },
+  });
+  if (!eocdRes.ok) return [];
+  const tailBytes = new Uint8Array(await eocdRes.arrayBuffer());
+
+  let cdSize = 0;
+  let cdOffset = -1;
+  const tailView = new DataView(tailBytes.buffer, tailBytes.byteOffset, tailBytes.byteLength);
+  for (let i = tailBytes.length - 22; i >= 0; i--) {
+    if (
+      tailBytes[i] === 0x50 &&
+      tailBytes[i + 1] === 0x4b &&
+      tailBytes[i + 2] === 0x05 &&
+      tailBytes[i + 3] === 0x06
+    ) {
+      cdSize = tailView.getUint32(i + 12, true);
+      cdOffset = tailView.getUint32(i + 16, true);
+      break;
+    }
+  }
+
+  // Fallback if EOCD not found (e.g. ZIP64) — scan tail up to 512 KB
+  if (cdOffset < 0 || cdSize <= 0 || cdSize > 8 * 1024 * 1024 || cdOffset + cdSize > totalArchiveSize) {
+    const fallbackSize = Math.min(524288, chunkSizes[lastIdx]);
+    const fbStart = Math.max(0, chunkSizes[lastIdx] - fallbackSize);
+    const fbRes = await fetch(lastChunkUrl, {
+      headers: {
+        Authorization: `Bearer ${supabaseServiceKey}`,
+        apikey: supabaseServiceKey,
+        Range: `bytes=${fbStart}-${chunkSizes[lastIdx] - 1}`,
+      },
+    });
+    if (!fbRes.ok) return [];
+    return parseZipCentralDirectory(new Uint8Array(await fbRes.arrayBuffer()));
+  }
+
+  // 2. Fetch exact [cdOffset, cdOffset + cdSize - 1] across chunk boundaries
+  const cdEnd = cdOffset + cdSize - 1;
+  const segments: Uint8Array[] = [];
+  let cursor = 0;
+  for (let i = 0; i < totalChunks; i++) {
+    const cStart = cursor;
+    const cEnd = cursor + chunkSizes[i] - 1;
+    cursor += chunkSizes[i];
+    if (cEnd < cdOffset || cStart > cdEnd) continue;
+
+    const localStart = Math.max(0, cdOffset - cStart);
+    const localEnd = Math.min(chunkSizes[i] - 1, cdEnd - cStart);
+    const cUrl = `${supabaseUrl}/storage/v1/object/${BUCKET}/${repoId}/${commitHash}/chunks/part-${i}`;
+    const segRes = await fetch(cUrl, {
+      headers: {
+        Authorization: `Bearer ${supabaseServiceKey}`,
+        apikey: supabaseServiceKey,
+        Range: `bytes=${localStart}-${localEnd}`,
+      },
+    });
+    if (!segRes.ok) return [];
+    segments.push(new Uint8Array(await segRes.arrayBuffer()));
+  }
+
+  if (segments.length === 0) return [];
+  if (segments.length === 1) return parseZipCentralDirectory(segments[0]);
+
+  const totalLen = segments.reduce((s, seg) => s + seg.byteLength, 0);
+  const merged = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const seg of segments) {
+    merged.set(seg, offset);
+    offset += seg.byteLength;
+  }
+  return parseZipCentralDirectory(merged);
 }
 
 interface ParsedZipEntryMeta {
@@ -194,31 +336,39 @@ function parseZipCentralDirectory(bytes: Uint8Array): ParsedZipEntryMeta[] {
   return results;
 }
 
-async function buildAndSaveEdgeFileIndex(
+interface PrevIndexEntry {
+  path: string;
+  size_bytes: number;
+  content_hash: string;
+  origin_commit_hash: string;
+}
+
+async function fetchLatestParentIndex(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   supabase: any,
-  params: {
-    repoId: string;
-    commitHash: string;
-    parentCommitHash?: string | null;
-    storageMode: 'direct' | 'merged' | 'chunked';
-    chunkCount: number;
-    entries: ParsedZipEntryMeta[];
-  },
-) {
-  const { repoId, commitHash, parentCommitHash = null, storageMode, chunkCount, entries } = params;
+  repoId: string,
+  excludeCommitHash?: string | null,
+  parentCommitHint?: string | null,
+): Promise<{
+  parentCommitHash: string | null;
+  prevMap: Map<string, PrevIndexEntry>;
+  prevList: PrevIndexEntry[];
+}> {
+  const prevMap = new Map<string, PrevIndexEntry>();
+  const prevList: PrevIndexEntry[] = [];
+  let resolvedParent = parentCommitHint ?? null;
 
-  const prevMap = new Map<string, { size_bytes: number; content_hash: string; origin_commit_hash: string }>();
-  let resolvedParent = parentCommitHash;
   if (!resolvedParent) {
-    const { data: prevCommit } = await supabase
+    let q = supabase
       .from('commits')
       .select('commit_hash')
       .eq('repo_id', repoId)
-      .neq('commit_hash', commitHash)
       .order('created_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+      .limit(1);
+    if (excludeCommitHash) {
+      q = q.neq('commit_hash', excludeCommitHash);
+    }
+    const { data: prevCommit } = await q.maybeSingle();
     if (prevCommit?.commit_hash) resolvedParent = prevCommit.commit_hash;
   }
 
@@ -231,7 +381,19 @@ async function buildAndSaveEdgeFileIndex(
         const parsed = JSON.parse(await prevIdxBlob.text());
         if (Array.isArray(parsed?.files)) {
           for (const f of parsed.files) {
-            if (f?.path) prevMap.set(f.path, f);
+            if (f?.path) {
+              const norm: PrevIndexEntry = {
+                path: f.path,
+                size_bytes: Number(f.size_bytes ?? 0) || 0,
+                content_hash: typeof f.content_hash === 'string' ? f.content_hash : '',
+                origin_commit_hash:
+                  typeof f.origin_commit_hash === 'string' && f.origin_commit_hash
+                    ? f.origin_commit_hash
+                    : resolvedParent,
+              };
+              prevMap.set(f.path, norm);
+              prevList.push(norm);
+            }
           }
         }
       } catch {
@@ -239,6 +401,43 @@ async function buildAndSaveEdgeFileIndex(
       }
     }
   }
+
+  return { parentCommitHash: resolvedParent, prevMap, prevList };
+}
+
+async function buildAndSaveEdgeFileIndex(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  supabase: any,
+  params: {
+    repoId: string;
+    commitHash: string;
+    parentCommitHash?: string | null;
+    storageMode: 'direct' | 'merged' | 'chunked';
+    chunkCount: number;
+    entries: ParsedZipEntryMeta[];
+    uploadMode?: 'delta' | 'full';
+    inheritedPaths?: string[] | null;
+    sha256Map?: Map<string, string> | null;
+  },
+) {
+  const {
+    repoId,
+    commitHash,
+    parentCommitHash = null,
+    storageMode,
+    chunkCount,
+    entries,
+    uploadMode = 'full',
+    inheritedPaths = null,
+    sha256Map = null,
+  } = params;
+
+  const { parentCommitHash: resolvedParent, prevMap, prevList } = await fetchLatestParentIndex(
+    supabase,
+    repoId,
+    commitHash,
+    parentCommitHash,
+  );
 
   const { data: visRows } = await supabase
     .from('file_visibility')
@@ -271,20 +470,31 @@ async function buildAndSaveEdgeFileIndex(
   let uploadBytes = 0;
   let savedBytes = 0;
 
+  const uploadedPathSet = new Set<string>();
   const indexFiles = entries.map((e) => {
+    uploadedPathSet.add(e.path);
     const slash = e.path.lastIndexOf('/');
     const fileName = slash >= 0 ? e.path.slice(slash + 1) : e.path;
     const folderPath = slash >= 0 ? e.path.slice(0, slash) : '';
     const parts = e.path.split('/');
     for (let i = 1; i < parts.length; i++) folders.add(parts.slice(0, i).join('/'));
 
+    const clientOrServerSha = sha256Map?.get(e.path);
+    const effectiveHash = isSha256Hex(clientOrServerSha) ? clientOrServerSha.toLowerCase() : e.crcHex;
+
     const prev = prevMap.get(e.path);
     let status: 'added' | 'modified' | 'unchanged' = 'added';
     let originHash = commitHash;
+
     if (prev) {
-      if (prev.size_bytes === e.sizeBytes && prev.content_hash === e.crcHex) {
+      const sameSize = prev.size_bytes === e.sizeBytes;
+      const hashMatches =
+        (isSha256Hex(prev.content_hash) && isSha256Hex(effectiveHash) && prev.content_hash.toLowerCase() === effectiveHash) ||
+        (prev.content_hash.startsWith('crc32:') && e.crcHex === prev.content_hash);
+
+      if (sameSize && hashMatches) {
         status = 'unchanged';
-        originHash = prev.origin_commit_hash || resolvedParent || commitHash;
+        originHash = uploadMode === 'delta' ? (prev.origin_commit_hash || resolvedParent || commitHash) : commitHash;
       } else {
         status = 'modified';
       }
@@ -299,8 +509,11 @@ async function buildAndSaveEdgeFileIndex(
       uploadBytes += e.sizeBytes;
     } else {
       unchanged++;
-      savedBytes += e.sizeBytes;
+      if (uploadMode === 'delta') savedBytes += e.sizeBytes;
+      else uploadBytes += e.sizeBytes;
     }
+
+    const useSourceCommit = uploadMode === 'delta' && status === 'unchanged' && originHash !== commitHash;
 
     return {
       path: e.path,
@@ -310,12 +523,46 @@ async function buildAndSaveEdgeFileIndex(
       status,
       origin_commit_hash: originHash,
       origin_commit_id: null,
-      content_hash: e.crcHex,
-      storage_source: status === 'unchanged' ? 'source_commit' : ownSource,
-      storage_path: status === 'unchanged' ? `${repoId}/${originHash}/source.zip` : ownPath,
+      content_hash: effectiveHash,
+      storage_source: useSourceCommit ? 'source_commit' : ownSource,
+      storage_path: useSourceCommit ? `${repoId}/${originHash}/source.zip` : ownPath,
       visibility: isPathPublic(e.path) ? 'public' : 'private',
     };
   });
+
+  // In delta mode (or when inheritedPaths is explicitly provided), carry over unchanged files from prevList
+  if ((uploadMode === 'delta' || (inheritedPaths && inheritedPaths.length > 0)) && prevList.length > 0) {
+    const allowedInheritSet = inheritedPaths && inheritedPaths.length > 0 ? new Set(inheritedPaths) : null;
+    for (const prev of prevList) {
+      if (uploadedPathSet.has(prev.path)) continue;
+      if (allowedInheritSet && !allowedInheritSet.has(prev.path)) continue;
+
+      const slash = prev.path.lastIndexOf('/');
+      const fileName = slash >= 0 ? prev.path.slice(slash + 1) : prev.path;
+      const folderPath = slash >= 0 ? prev.path.slice(0, slash) : '';
+      const parts = prev.path.split('/');
+      for (let i = 1; i < parts.length; i++) folders.add(parts.slice(0, i).join('/'));
+
+      const originHash = prev.origin_commit_hash || resolvedParent || commitHash;
+      totalSize += prev.size_bytes;
+      unchanged++;
+      savedBytes += prev.size_bytes;
+
+      indexFiles.push({
+        path: prev.path,
+        file_name: fileName,
+        folder_path: folderPath,
+        size_bytes: prev.size_bytes,
+        status: 'unchanged',
+        origin_commit_hash: originHash,
+        origin_commit_id: null,
+        content_hash: prev.content_hash,
+        storage_source: 'source_commit',
+        storage_path: `${repoId}/${originHash}/source.zip`,
+        visibility: isPathPublic(prev.path) ? 'public' : 'private',
+      });
+    }
+  }
 
   const summary = {
     total_files: indexFiles.length,
@@ -408,8 +655,13 @@ Deno.serve(async (req: Request) => {
     return new Response('ok', { headers: corsHeaders });
   }
 
-  if (req.method !== 'POST' && req.method !== 'PUT' && req.method !== 'DELETE') {
-    return jsonResponse({ error: 'Method Not Allowed. Use POST, PUT, or DELETE.' }, 405);
+  if (
+    req.method !== 'GET' &&
+    req.method !== 'POST' &&
+    req.method !== 'PUT' &&
+    req.method !== 'DELETE'
+  ) {
+    return jsonResponse({ error: 'Method Not Allowed. Use GET, POST, PUT, or DELETE.' }, 405);
   }
 
   try {
@@ -509,6 +761,148 @@ Deno.serve(async (req: Request) => {
       rawAction ||
       (typeof parsedJsonBody?.action === 'string' ? parsedJsonBody.action.trim().toLowerCase() : '') ||
       (qChunkIdx !== null || parsedJsonBody?.chunk_index !== undefined ? 'chunk' : '');
+
+    if (req.method === 'GET' && effectiveAction !== 'index' && effectiveAction !== 'diff') {
+      return jsonResponse(
+        { error: 'GET is only supported for ?action=index or ?action=diff. Use POST/PUT to upload.' },
+        405,
+      );
+    }
+
+    // Parse delta upload options (upload_mode=delta, inherited_paths, file_hashes)
+    const rawUploadMode = (
+      url.searchParams.get('upload_mode') ??
+      url.searchParams.get('mode') ??
+      req.headers.get('x-upload-mode') ??
+      (typeof parsedJsonBody?.upload_mode === 'string' ? parsedJsonBody.upload_mode : '')
+    )
+      .trim()
+      .toLowerCase();
+
+    let inheritedPaths: string[] | null = Array.isArray(parsedJsonBody?.inherited_paths)
+      ? parsedJsonBody.inherited_paths.filter((p: unknown): p is string => typeof p === 'string' && p.length > 0)
+      : null;
+    if (!inheritedPaths) {
+      const qInherit = url.searchParams.get('inherited_paths');
+      if (qInherit) {
+        try {
+          const parsed = JSON.parse(qInherit);
+          if (Array.isArray(parsed)) {
+            inheritedPaths = parsed.filter((p: unknown): p is string => typeof p === 'string' && p.length > 0);
+          }
+        } catch {
+          // ignore malformed inherited_paths query param
+        }
+      }
+    }
+
+    const clientSha256Map = new Map<string, string>();
+    if (parsedJsonBody?.file_hashes && typeof parsedJsonBody.file_hashes === 'object') {
+      for (const [p, h] of Object.entries(parsedJsonBody.file_hashes as Record<string, unknown>)) {
+        if (typeof p === 'string' && isSha256Hex(h)) {
+          clientSha256Map.set(p, h.toLowerCase());
+        }
+      }
+    }
+
+    const uploadMode: 'delta' | 'full' =
+      rawUploadMode === 'delta' ||
+      parsedJsonBody?.delta === true ||
+      (inheritedPaths !== null && inheritedPaths.length > 0)
+        ? 'delta'
+        : 'full';
+
+    // ── Mode 0A: Fetch latest File Index (?action=index) via apul_ token ────
+    if (effectiveAction === 'index') {
+      const targetHash = normalizeCommitHash(customHash) || null;
+      const { parentCommitHash, prevList } = await fetchLatestParentIndex(
+        supabase,
+        repoId,
+        null,
+        targetHash,
+      );
+
+      let commitMeta: { commit_hash: string; message: string; created_at: string } | null = null;
+      if (parentCommitHash) {
+        const { data: cRow } = await supabase
+          .from('commits')
+          .select('commit_hash, message, created_at')
+          .eq('repo_id', repoId)
+          .eq('commit_hash', parentCommitHash)
+          .maybeSingle();
+        commitMeta = cRow ?? null;
+      }
+
+      return jsonResponse({
+        success: true,
+        mode: 'index',
+        repository_id: repoId,
+        repository_name: repo.name,
+        has_index: prevList.length > 0,
+        commit_hash: parentCommitHash,
+        commit_message: commitMeta?.message ?? null,
+        created_at: commitMeta?.created_at ?? null,
+        total_files: prevList.length,
+        files: prevList,
+      });
+    }
+
+    // ── Mode 0B: Server-side Diff Comparison (?action=diff) via apul_ token ──
+    if (effectiveAction === 'diff') {
+      const localList = Array.isArray(parsedJsonBody?.files) ? parsedJsonBody.files : [];
+      const { parentCommitHash, prevMap, prevList } = await fetchLatestParentIndex(
+        supabase,
+        repoId,
+        null,
+        normalizeCommitHash(customHash) || null,
+      );
+
+      const added: { path: string; size_bytes: number }[] = [];
+      const modified: { path: string; size_bytes: number; previous_size_bytes: number }[] = [];
+      const unchanged: { path: string; size_bytes: number; origin_commit_hash: string }[] = [];
+
+      for (const item of localList) {
+        if (!item || typeof item.path !== 'string') continue;
+        const clean = sanitizeZipPath(item.path);
+        if (!clean) continue;
+        const sizeBytes = Number(item.size_bytes ?? item.size ?? 0) || 0;
+        const sha = typeof item.sha256 === 'string' ? item.sha256.trim().toLowerCase() : '';
+        const prev = prevMap.get(clean);
+
+        if (!prev) {
+          added.push({ path: clean, size_bytes: sizeBytes });
+        } else if (prev.size_bytes !== sizeBytes) {
+          modified.push({ path: clean, size_bytes: sizeBytes, previous_size_bytes: prev.size_bytes });
+        } else if (isSha256Hex(sha) && isSha256Hex(prev.content_hash)) {
+          if (sha === prev.content_hash.toLowerCase()) {
+            unchanged.push({ path: clean, size_bytes: sizeBytes, origin_commit_hash: prev.origin_commit_hash });
+          } else {
+            modified.push({ path: clean, size_bytes: sizeBytes, previous_size_bytes: prev.size_bytes });
+          }
+        } else {
+          // Matching size when no SHA-256 is supplied on one side
+          unchanged.push({ path: clean, size_bytes: sizeBytes, origin_commit_hash: prev.origin_commit_hash });
+        }
+      }
+
+      return jsonResponse({
+        success: true,
+        mode: 'diff',
+        repository_id: repoId,
+        repository_name: repo.name,
+        has_previous_index: prevList.length > 0,
+        parent_commit_hash: parentCommitHash,
+        added,
+        modified,
+        unchanged,
+        summary: {
+          added_count: added.length,
+          modified_count: modified.length,
+          unchanged_count: unchanged.length,
+          total_previous_files: prevList.length,
+        },
+      });
+    }
 
     // ── Mode B3: Abort / cleanup partial chunks ──────────────────────────────
     if (effectiveAction === 'abort' || effectiveAction === 'cleanup') {
@@ -662,6 +1056,7 @@ Deno.serve(async (req: Request) => {
 
       // 1. Verify ALL chunks exist and sum their byte sizes via HEAD
       let computedTotalSize = 0;
+      const chunkSizes: number[] = [];
       const missingChunks: number[] = [];
 
       for (let i = 0; i < totalChunks; i++) {
@@ -675,13 +1070,16 @@ Deno.serve(async (req: Request) => {
         });
         if (!headRes.ok) {
           missingChunks.push(i);
+          chunkSizes.push(0);
           continue;
         }
         const len = Number(headRes.headers.get('content-length') ?? '0');
         if (!Number.isFinite(len) || len <= 0) {
           missingChunks.push(i);
+          chunkSizes.push(0);
           continue;
         }
+        chunkSizes.push(len);
         computedTotalSize += len;
       }
 
@@ -818,7 +1216,7 @@ Deno.serve(async (req: Request) => {
         await supabase.storage.from(BUCKET).remove(chunkPaths);
       }
 
-      // 2b. Extract lightweight File Index from Central Directory (tail of last chunk, <= 128 KB)
+      // 2b. Extract File Index from exact ZIP Central Directory (handles > 50 MB / multi-chunk CD)
       const parentCommitHint = normalizeCommitHash(
         url.searchParams.get('parent_commit') ??
           req.headers.get('x-parent-commit') ??
@@ -826,16 +1224,24 @@ Deno.serve(async (req: Request) => {
       ) || null;
       let parsedEntries: ParsedZipEntryMeta[] = [];
       try {
-        const lastChunkUrl = `${supabaseUrl}/storage/v1/object/${BUCKET}/${repoId}/${commitHash}/chunks/part-${totalChunks - 1}`;
-        const tailRes = await fetch(lastChunkUrl, {
-          headers: {
-            Authorization: `Bearer ${supabaseServiceKey}`,
-            apikey: supabaseServiceKey,
-            Range: 'bytes=-131072',
-          },
-        });
-        if (tailRes.ok) {
-          parsedEntries = parseZipCentralDirectory(new Uint8Array(await tailRes.arrayBuffer()));
+        if (finalStorageMode === 'merged') {
+          const { data: mergedBlob } = await supabase.storage.from(BUCKET).download(finalStoragePath);
+          if (mergedBlob) {
+            const mergedBytes = new Uint8Array(await mergedBlob.arrayBuffer());
+            parsedEntries = parseZipCentralDirectory(mergedBytes);
+            const serverShaMap = await computeZipEntrySha256Map(mergedBytes);
+            for (const [k, v] of serverShaMap.entries()) {
+              if (!clientSha256Map.has(k)) clientSha256Map.set(k, v);
+            }
+          }
+        } else {
+          parsedEntries = await readChunkedZipCentralDirectory(
+            supabaseUrl,
+            supabaseServiceKey,
+            repoId,
+            commitHash,
+            chunkSizes,
+          );
         }
       } catch {
         // non-fatal — index can still be saved with empty/minimal entries
@@ -848,6 +1254,9 @@ Deno.serve(async (req: Request) => {
         storageMode: finalStorageMode,
         chunkCount: totalChunks,
         entries: parsedEntries,
+        uploadMode,
+        inheritedPaths,
+        sha256Map: clientSha256Map,
       });
 
       // 3. Insert commit row ONLY after storage + file-index.json are 100% verified
@@ -1044,13 +1453,17 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: `Storage upload failed: ${uploadErr.message}` }, 500);
     }
 
-    // 6b. Build & save File Index from ZIP Central Directory
+    // 6b. Build & save File Index from ZIP Central Directory + SHA-256
     const parentCommitHint = normalizeCommitHash(
       url.searchParams.get('parent_commit') ??
         req.headers.get('x-parent-commit') ??
         (typeof parsedJsonBody?.parent_commit_hash === 'string' ? parsedJsonBody.parent_commit_hash : ''),
     ) || null;
     const singleEntries = parseZipCentralDirectory(zipBytes);
+    const serverShaMap = await computeZipEntrySha256Map(zipBytes);
+    for (const [k, v] of serverShaMap.entries()) {
+      if (!clientSha256Map.has(k)) clientSha256Map.set(k, v);
+    }
     const singleIndexMeta = await buildAndSaveEdgeFileIndex(supabase, {
       repoId,
       commitHash,
@@ -1058,6 +1471,9 @@ Deno.serve(async (req: Request) => {
       storageMode: 'direct',
       chunkCount: 1,
       entries: singleEntries,
+      uploadMode,
+      inheritedPaths,
+      sha256Map: clientSha256Map,
     });
 
     // 7. Insert commit record into commits table (with safe fallback if optional columns don't exist yet)

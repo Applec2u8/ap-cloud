@@ -11,6 +11,7 @@ import {
   Link as LinkIcon, ShieldAlert
 } from 'lucide-react';
 import { useAdmin } from '../hooks/useAdmin';
+import { removeStoragePrefix, deleteReleaseStorageSafely } from '../lib/storageCleanup';
 import { cn } from '@/lib/utils';
 
 const SettingsPage: React.FC = () => {
@@ -120,16 +121,26 @@ const SettingsPage: React.FC = () => {
     setDeleting(true);
     setDeleteError(null);
     try {
-      // Delete all storage objects for this repo
-      const { data: objects } = await supabase.storage
-        .from('repo-storage')
-        .list(repoInfo.id);
-      if (objects && objects.length > 0) {
-        await supabase.storage
-          .from('repo-storage')
-          .remove(objects.map(o => `${repoInfo.id}/${o.name}`));
+      // 1. Delete all releases files belonging to this repo from `updates` bucket
+      const { data: repoReleases } = await supabase
+        .from('releases')
+        .select('id, repository_id, version, filename, public_url')
+        .eq('repository_id', repoInfo.id);
+      if (repoReleases && repoReleases.length > 0) {
+        const { data: allReleases } = await supabase
+          .from('releases')
+          .select('id, repository_id, version, filename, public_url');
+        const otherReleases = (allReleases ?? []).filter(
+          (r) => r.repository_id !== repoInfo.id,
+        );
+        for (const rel of repoReleases) {
+          await deleteReleaseStorageSafely(rel, otherReleases);
+        }
       }
-      // Delete DB record (cascades to commits)
+
+      // 2. Recursively delete all storage objects for this repo (commit folders, chunks, source.zip, file-index.json, etc.)
+      await removeStoragePrefix('repo-storage', repoInfo.id);
+      // 3. Delete DB record (cascades to commits & releases)
       const { error } = await supabase.from('repositories').delete().eq('id', repoInfo.id);
       if (error) throw error;
       navigate('/cloud-admin', { replace: true });

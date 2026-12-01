@@ -22,6 +22,7 @@ import {
 import { useAdmin } from '../hooks/useAdmin';
 import { useFileVisibility } from '../hooks/useFileVisibility';
 import { downloadFilteredZip } from '../lib/downloadFilteredZip';
+import { removeStoragePrefix } from '../lib/storageCleanup';
 import FileIndexMap from '../components/FileIndexMap';
 import {
   fetchCommitFileIndex,
@@ -248,27 +249,11 @@ const RepositoryPage: React.FC = () => {
 
     setDeletingCommitId(commit.id);
     try {
-      // 1. Remove ALL archive artifacts from repo-storage (best-effort)
-      //    Covers: source.zip (direct/merged), manifest.json + chunks (chunked mode), files.json
+      // 1. Recursively remove ALL archive artifacts from repo-storage (source.zip, file-index.json, manifest.json, chunks/part-*, etc.)
       const prefix = `${repoInfo.id}/${commit.commit_hash}`;
-      const pathsToRemove = [
-        `${prefix}/source.zip`,
-        `${prefix}/manifest.json`,
-        `${prefix}/files.json`,
-        `${prefix}/commit-meta.json`,
-      ];
-      // Try to list chunk files
-      const { data: chunkList } = await supabase.storage
-        .from('repo-storage')
-        .list(`${prefix}/chunks`);
-      if (chunkList && chunkList.length > 0) {
-        chunkList.forEach((f) => pathsToRemove.push(`${prefix}/chunks/${f.name}`));
-      }
-      const { error: storageErr } = await supabase.storage
-        .from('repo-storage')
-        .remove(pathsToRemove);
+      const { error: storageErr } = await removeStoragePrefix('repo-storage', prefix);
       if (storageErr) {
-        console.warn('Storage delete warning:', storageErr.message);
+        console.warn('Storage delete warning:', storageErr);
       }
 
       // 2. Delete commit row from DB

@@ -9,8 +9,10 @@ import ReleaseCard from '../components/ReleaseCard';
 import ThemeSwitcher from '../components/ThemeSwitcher';
 import RepositoriesTab from '../components/RepositoriesTab';
 import AnalyticsTab from '../components/AnalyticsTab';
+import DatabaseTab from '../components/DatabaseTab';
 import NotFoundPage from './NotFoundPage';
 import { checkAdminAccess, ensureDeviceTokenRegistered } from '../lib/deviceToken';
+import { deleteReleaseStorageSafely } from '../lib/storageCleanup';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -301,7 +303,7 @@ const AuthGate: React.FC = () => {
 
 // ─── Admin Panel ──────────────────────────────────────────────────────────────
 const AdminPanel: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<'analytics' | 'repositories' | 'releases'>('analytics');
+  const [activeTab, setActiveTab] = useState<'analytics' | 'repositories' | 'releases' | 'database'>('analytics');
   const [file, setFile] = useState<File | null>(null);
   const [appName, setAppName] = useState('');
   const [version, setVersion] = useState('');
@@ -526,13 +528,14 @@ const AdminPanel: React.FC = () => {
   };
 
   const handleDelete = async (id: string, filename: string) => {
-    // Find the release to get its version
     const release = releases.find((r) => r.id === id);
     if (!release) return;
 
-    // Delete from storage
-    const storagePath = `${release.version}/${filename}`;
-    await supabase.storage.from('updates').remove([storagePath]);
+    // Safely delete from `updates` bucket (handles both releases/<repoId>/<ver>/<file> and <ver>/<file> + public_url)
+    await deleteReleaseStorageSafely(
+      { ...release, filename: release.filename || filename },
+      releases,
+    );
 
     // Delete from DB
     await supabase.from('releases').delete().eq('id', id);
@@ -597,10 +600,11 @@ const AdminPanel: React.FC = () => {
                 Manage your releases and repositories.
               </p>
             </div>
-            <div className="flex bg-muted/50 p-1 rounded-lg">
+            <div className="flex bg-muted/50 p-1 rounded-lg overflow-x-auto max-w-full">
               <button
+                type="button"
                 onClick={() => setActiveTab('analytics')}
-                className={`px-4 py-1.5 text-sm font-medium rounded-md transition-all ${activeTab === 'analytics'
+                className={`px-3 sm:px-4 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-all whitespace-nowrap ${activeTab === 'analytics'
                   ? 'bg-background shadow-sm text-foreground'
                   : 'text-muted-foreground hover:text-foreground'
                   }`}
@@ -608,8 +612,9 @@ const AdminPanel: React.FC = () => {
                 Analytics
               </button>
               <button
+                type="button"
                 onClick={() => setActiveTab('repositories')}
-                className={`px-4 py-1.5 text-sm font-medium rounded-md transition-all ${activeTab === 'repositories'
+                className={`px-3 sm:px-4 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-all whitespace-nowrap ${activeTab === 'repositories'
                   ? 'bg-background shadow-sm text-foreground'
                   : 'text-muted-foreground hover:text-foreground'
                   }`}
@@ -617,13 +622,24 @@ const AdminPanel: React.FC = () => {
                 Repositories
               </button>
               <button
+                type="button"
                 onClick={() => setActiveTab('releases')}
-                className={`px-4 py-1.5 text-sm font-medium rounded-md transition-all ${activeTab === 'releases'
+                className={`px-3 sm:px-4 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-all whitespace-nowrap ${activeTab === 'releases'
                   ? 'bg-background shadow-sm text-foreground'
                   : 'text-muted-foreground hover:text-foreground'
                   }`}
               >
                 Releases
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('database')}
+                className={`px-3 sm:px-4 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-all whitespace-nowrap ${activeTab === 'database'
+                  ? 'bg-background shadow-sm text-foreground'
+                  : 'text-muted-foreground hover:text-foreground'
+                  }`}
+              >
+                Database
               </button>
             </div>
           </div>
@@ -858,6 +874,8 @@ const AdminPanel: React.FC = () => {
             </div>
           ) : activeTab === 'repositories' ? (
             <RepositoriesTab />
+          ) : activeTab === 'database' ? (
+            <DatabaseTab />
           ) : (
             <AnalyticsTab />
           )}

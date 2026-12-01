@@ -269,103 +269,133 @@ Deno.serve(async (req: Request) => {
     }
     const hasPrivate = Object.values(visibilityMap).some((v) => v === false);
 
-    // 5. Download source.zip from repo-storage (or fallback to chunked manifest.json for >50 MB commits)
-    const storagePath = `${repoId}/${commitRow.commit_hash}/source.zip`;
-    const { data: zipBlob, error: storageErr } = await supabase.storage
-      .from('repo-storage')
-      .download(storagePath);
+    // Optional: read file-index.json once (supports delta inheritance + rich response headers)
+    interface ParsedFileIndexEntry {
+      path?: string;
+      storage_source?: string;
+      origin_commit_hash?: string;
+    }
+    interface ParsedFileIndex {
+      storage_mode?: string;
+      chunk_count?: number;
+      summary?: {
+        total_files?: number;
+        added_count?: number;
+        modified_count?: number;
+        unchanged_count?: number;
+      };
+      files?: ParsedFileIndexEntry[];
+    }
+    let parsedIdx: ParsedFileIndex | null = null;
+    try {
+      const { data: idxBlob } = await supabase.storage
+        .from('repo-storage')
+        .download(`${repoId}/${commitRow.commit_hash}/file-index.json`);
+      if (idxBlob) {
+        parsedIdx = JSON.parse(await idxBlob.text()) as ParsedFileIndex;
+      }
+    } catch {
+      // Legacy commit without file-index.json — proceed seamlessly
+    }
+
+    const downloadArchiveEntries = async (targetHash: string): Promise<Record<string, Uint8Array>> => {
+      const targetZipPath = `${repoId}/${targetHash}/source.zip`;
+      const { data: targetBlob, error: targetErr } = await supabase.storage
+        .from('repo-storage')
+        .download(targetZipPath);
+      if (!targetErr && targetBlob) {
+        return unzipSync(new Uint8Array(await targetBlob.arrayBuffer()));
+      }
+      const mPath = `${repoId}/${targetHash}/manifest.json`;
+      const { data: mBlob, error: mErr } = await supabase.storage
+        .from('repo-storage')
+        .download(mPath);
+      if (mErr || !mBlob) {
+        throw new Error(`Archive not found for commit ${targetHash}`);
+      }
+      const m = JSON.parse(await mBlob.text()) as { chunked?: boolean; totalChunks?: number };
+      const tChunks = Number(m?.totalChunks ?? 0);
+      if (!m?.chunked || !Number.isInteger(tChunks) || tChunks <= 0) {
+        throw new Error(`Invalid chunked manifest for commit ${targetHash}`);
+      }
+      const parts: Uint8Array[] = [];
+      let totalLen = 0;
+      for (let i = 0; i < tChunks; i++) {
+        const { data: pBlob, error: pErr } = await supabase.storage
+          .from('repo-storage')
+          .download(`${repoId}/${targetHash}/chunks/part-${i}`);
+        if (pErr || !pBlob) throw new Error(`Missing chunk ${i} for commit ${targetHash}`);
+        const arr = new Uint8Array(await pBlob.arrayBuffer());
+        parts.push(arr);
+        totalLen += arr.byteLength;
+      }
+      const merged = new Uint8Array(totalLen);
+      let off = 0;
+      for (const p of parts) {
+        merged.set(p, off);
+        off += p.byteLength;
+      }
+      return unzipSync(merged);
+    };
+
+    const inheritedEntries =
+      parsedIdx?.files?.filter(
+        (e) =>
+          e.storage_source === 'source_commit' &&
+          typeof e.origin_commit_hash === 'string' &&
+          e.origin_commit_hash.length > 0 &&
+          e.origin_commit_hash !== commitRow.commit_hash,
+      ) ?? [];
 
     let outputBytes: Uint8Array | null = null;
     let chunkedStream: { body: ReadableStream<Uint8Array>; totalSize: number } | null = null;
 
-    if (!storageErr && zipBlob) {
-      const rawBytes = new Uint8Array(await zipBlob.arrayBuffer());
-      outputBytes = rawBytes;
+    if (inheritedEntries.length > 0 && parsedIdx?.files) {
+      // Delta commit: reconstruct complete archive from own delta + inherited origin commits
+      const uniqueOrigins = Array.from(
+        new Set(inheritedEntries.map((e) => e.origin_commit_hash as string)),
+      );
+      const [ownEntries, originPairs] = await Promise.all([
+        downloadArchiveEntries(commitRow.commit_hash),
+        Promise.all(
+          uniqueOrigins.map(async (originHash) => {
+            const entries = await downloadArchiveEntries(originHash);
+            return [originHash, entries] as const;
+          }),
+        ),
+      ]);
+      const originMap = new Map<string, Record<string, Uint8Array>>(originPairs);
+      const assembled: Record<string, Uint8Array> = {};
 
-      if (hasPrivate) {
-        const unzipped = unzipSync(rawBytes);
-        const filtered: Record<string, Uint8Array> = {};
-        for (const [name, content] of Object.entries(unzipped)) {
-          const checkPath = name.endsWith('/') ? name.slice(0, -1) : name;
-          if (!checkPath) continue;
-          if (getEffectiveVisibility(checkPath, visibilityMap)) {
-            filtered[name] = content;
+      for (const entry of parsedIdx.files) {
+        const entryPath = entry.path;
+        if (!entryPath) continue;
+        if (hasPrivate && !getEffectiveVisibility(entryPath, visibilityMap)) continue;
+        if (entry.storage_source === 'source_commit' && entry.origin_commit_hash) {
+          const inherited = originMap.get(entry.origin_commit_hash)?.[entryPath];
+          if (inherited) {
+            assembled[entryPath] = inherited;
+            continue;
           }
         }
-        outputBytes = zipSync(filtered, { level: 0 });
+        if (ownEntries[entryPath]) {
+          assembled[entryPath] = ownEntries[entryPath];
+        }
       }
+      outputBytes = zipSync(assembled, { level: 0 });
     } else {
-      // Fallback for >50 MB chunked commits (manifest.json + chunks/part-*)
-      const manifestPath = `${repoId}/${commitRow.commit_hash}/manifest.json`;
-      const { data: manifestBlob, error: manifestErr } = await supabase.storage
+      // 5. Classic path: Download source.zip from repo-storage (or fallback to chunked manifest.json for >50 MB commits)
+      const storagePath = `${repoId}/${commitRow.commit_hash}/source.zip`;
+      const { data: zipBlob, error: storageErr } = await supabase.storage
         .from('repo-storage')
-        .download(manifestPath);
+        .download(storagePath);
 
-      if (manifestErr || !manifestBlob) {
-        return jsonError(`Commit archive not found: ${storageErr?.message ?? 'no data'}`, 404);
-      }
+      if (!storageErr && zipBlob) {
+        const rawBytes = new Uint8Array(await zipBlob.arrayBuffer());
+        outputBytes = rawBytes;
 
-      const manifest = JSON.parse(await manifestBlob.text()) as {
-        chunked?: boolean;
-        totalChunks?: number;
-        totalSize?: number;
-      };
-      const totalChunks = Number(manifest?.totalChunks ?? 0);
-      if (!manifest?.chunked || !Number.isInteger(totalChunks) || totalChunks <= 0) {
-        return jsonError('Invalid chunked commit manifest', 500);
-      }
-
-      if (!hasPrivate && typeof manifest.totalSize === 'number' && manifest.totalSize > 0) {
-        // Stream chunks sequentially with ~0 RAM overhead
-        const body = new ReadableStream<Uint8Array>({
-          async start(controller) {
-            try {
-              for (let i = 0; i < totalChunks; i++) {
-                const partPath = `${repoId}/${commitRow.commit_hash}/chunks/part-${i}`;
-                const { data: partBlob, error: partErr } = await supabase.storage
-                  .from('repo-storage')
-                  .download(partPath);
-                if (partErr || !partBlob) {
-                  throw new Error(`Missing chunk ${i}`);
-                }
-                const reader = partBlob.stream().getReader();
-                while (true) {
-                  const { done, value } = await reader.read();
-                  if (done) break;
-                  if (value) controller.enqueue(value);
-                }
-              }
-              controller.close();
-            } catch (e) {
-              controller.error(e);
-            }
-          },
-        });
-        chunkedStream = { body, totalSize: manifest.totalSize };
-      } else {
-        // Merge chunks in memory to filter out private files
-        const parts: Uint8Array[] = [];
-        let totalLen = 0;
-        for (let i = 0; i < totalChunks; i++) {
-          const partPath = `${repoId}/${commitRow.commit_hash}/chunks/part-${i}`;
-          const { data: partBlob, error: partErr } = await supabase.storage
-            .from('repo-storage')
-            .download(partPath);
-          if (partErr || !partBlob) {
-            return jsonError(`Missing chunk ${i} in commit archive`, 500);
-          }
-          const arr = new Uint8Array(await partBlob.arrayBuffer());
-          parts.push(arr);
-          totalLen += arr.byteLength;
-        }
-        const merged = new Uint8Array(totalLen);
-        let offset = 0;
-        for (const p of parts) {
-          merged.set(p, offset);
-          offset += p.byteLength;
-        }
         if (hasPrivate) {
-          const unzipped = unzipSync(merged);
+          const unzipped = unzipSync(rawBytes);
           const filtered: Record<string, Uint8Array> = {};
           for (const [name, content] of Object.entries(unzipped)) {
             const checkPath = name.endsWith('/') ? name.slice(0, -1) : name;
@@ -375,8 +405,91 @@ Deno.serve(async (req: Request) => {
             }
           }
           outputBytes = zipSync(filtered, { level: 0 });
+        }
+      } else {
+        // Fallback for >50 MB chunked commits (manifest.json + chunks/part-*)
+        const manifestPath = `${repoId}/${commitRow.commit_hash}/manifest.json`;
+        const { data: manifestBlob, error: manifestErr } = await supabase.storage
+          .from('repo-storage')
+          .download(manifestPath);
+
+        if (manifestErr || !manifestBlob) {
+          return jsonError(`Commit archive not found: ${storageErr?.message ?? 'no data'}`, 404);
+        }
+
+        const manifest = JSON.parse(await manifestBlob.text()) as {
+          chunked?: boolean;
+          totalChunks?: number;
+          totalSize?: number;
+        };
+        const totalChunks = Number(manifest?.totalChunks ?? 0);
+        if (!manifest?.chunked || !Number.isInteger(totalChunks) || totalChunks <= 0) {
+          return jsonError('Invalid chunked commit manifest', 500);
+        }
+
+        if (!hasPrivate && typeof manifest.totalSize === 'number' && manifest.totalSize > 0) {
+          // Stream chunks sequentially with ~0 RAM overhead
+          const body = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              try {
+                for (let i = 0; i < totalChunks; i++) {
+                  const partPath = `${repoId}/${commitRow.commit_hash}/chunks/part-${i}`;
+                  const { data: partBlob, error: partErr } = await supabase.storage
+                    .from('repo-storage')
+                    .download(partPath);
+                  if (partErr || !partBlob) {
+                    throw new Error(`Missing chunk ${i}`);
+                  }
+                  const reader = partBlob.stream().getReader();
+                  while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (value) controller.enqueue(value);
+                  }
+                }
+                controller.close();
+              } catch (e) {
+                controller.error(e);
+              }
+            },
+          });
+          chunkedStream = { body, totalSize: manifest.totalSize };
         } else {
-          outputBytes = merged;
+          // Merge chunks in memory to filter out private files
+          const parts: Uint8Array[] = [];
+          let totalLen = 0;
+          for (let i = 0; i < totalChunks; i++) {
+            const partPath = `${repoId}/${commitRow.commit_hash}/chunks/part-${i}`;
+            const { data: partBlob, error: partErr } = await supabase.storage
+              .from('repo-storage')
+              .download(partPath);
+            if (partErr || !partBlob) {
+              return jsonError(`Missing chunk ${i} in commit archive`, 500);
+            }
+            const arr = new Uint8Array(await partBlob.arrayBuffer());
+            parts.push(arr);
+            totalLen += arr.byteLength;
+          }
+          const merged = new Uint8Array(totalLen);
+          let offset = 0;
+          for (const p of parts) {
+            merged.set(p, offset);
+            offset += p.byteLength;
+          }
+          if (hasPrivate) {
+            const unzipped = unzipSync(merged);
+            const filtered: Record<string, Uint8Array> = {};
+            for (const [name, content] of Object.entries(unzipped)) {
+              const checkPath = name.endsWith('/') ? name.slice(0, -1) : name;
+              if (!checkPath) continue;
+              if (getEffectiveVisibility(checkPath, visibilityMap)) {
+                filtered[name] = content;
+              }
+            }
+            outputBytes = zipSync(filtered, { level: 0 });
+          } else {
+            outputBytes = merged;
+          }
         }
       }
     }
@@ -406,41 +519,31 @@ Deno.serve(async (req: Request) => {
     const safeRepoName = repo.name.replace(/[^a-zA-Z0-9._-]/g, '_');
     const shortHash = commitRow.commit_hash.slice(0, 7);
 
-    // Optional: read file-index.json metadata for rich response headers (non-blocking fallback for legacy commits)
-    let indexStorageMode = chunkedStream ? 'chunked' : 'direct';
-    let indexChunkCount = chunkedStream ? '2+' : '1';
-    let indexFileCount = '';
-    let indexAddedCount = '';
-    let indexModifiedCount = '';
-    let indexUnchangedCount = '';
-    let hasIndex = false;
-
-    try {
-      const { data: idxBlob } = await supabase.storage
-        .from('repo-storage')
-        .download(`${repoId}/${commitRow.commit_hash}/file-index.json`);
-      if (idxBlob) {
-        const parsedIdx = JSON.parse(await idxBlob.text()) as {
-          storage_mode?: string;
-          chunk_count?: number;
-          summary?: {
-            total_files?: number;
-            added_count?: number;
-            modified_count?: number;
-            unchanged_count?: number;
-          };
-        };
-        hasIndex = true;
-        if (parsedIdx.storage_mode) indexStorageMode = parsedIdx.storage_mode;
-        if (typeof parsedIdx.chunk_count === 'number') indexChunkCount = String(parsedIdx.chunk_count);
-        if (typeof parsedIdx.summary?.total_files === 'number') indexFileCount = String(parsedIdx.summary.total_files);
-        if (typeof parsedIdx.summary?.added_count === 'number') indexAddedCount = String(parsedIdx.summary.added_count);
-        if (typeof parsedIdx.summary?.modified_count === 'number') indexModifiedCount = String(parsedIdx.summary.modified_count);
-        if (typeof parsedIdx.summary?.unchanged_count === 'number') indexUnchangedCount = String(parsedIdx.summary.unchanged_count);
-      }
-    } catch {
-      // Legacy commit without file-index.json — proceed seamlessly
-    }
+    // Populate rich response headers from file-index.json if present
+    const indexStorageMode = parsedIdx?.storage_mode || (chunkedStream ? 'chunked' : 'direct');
+    const indexChunkCount =
+      typeof parsedIdx?.chunk_count === 'number'
+        ? String(parsedIdx.chunk_count)
+        : chunkedStream
+          ? '2+'
+          : '1';
+    const indexFileCount =
+      typeof parsedIdx?.summary?.total_files === 'number'
+        ? String(parsedIdx.summary.total_files)
+        : '';
+    const indexAddedCount =
+      typeof parsedIdx?.summary?.added_count === 'number'
+        ? String(parsedIdx.summary.added_count)
+        : '';
+    const indexModifiedCount =
+      typeof parsedIdx?.summary?.modified_count === 'number'
+        ? String(parsedIdx.summary.modified_count)
+        : '';
+    const indexUnchangedCount =
+      typeof parsedIdx?.summary?.unchanged_count === 'number'
+        ? String(parsedIdx.summary.unchanged_count)
+        : '';
+    const hasIndex = Boolean(parsedIdx);
 
     const responseBody = chunkedStream ? chunkedStream.body : outputBytes!;
     const contentLength = chunkedStream ? chunkedStream.totalSize : outputBytes!.byteLength;

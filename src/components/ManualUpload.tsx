@@ -1,6 +1,6 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 import {
-  Upload, X, CheckCircle, Loader2, FolderArchive, FileText, HelpCircle, GitCommit, MessageSquare, Copy, Check, Plus, Pencil, ChevronDown
+  Upload, X, CheckCircle, Loader2, FolderArchive, FileText, HelpCircle, GitCommit, MessageSquare, Copy, Check, Plus, Pencil, ChevronDown, AlertTriangle
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
@@ -165,7 +165,18 @@ const CommitMessageModal: React.FC<{
   const [forceFullUpload, setForceFullUpload] = useState(false);
   const [showDiffFiles, setShowDiffFiles] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const canConfirm = !isPreviewing && !previewError && !!preview && !isSubmitting;
+
+  const hasNoChanges = Boolean(
+    indexDiff?.hasPreviousIndex &&
+    indexDiff.addedFiles.length === 0 &&
+    indexDiff.modifiedFiles.length === 0,
+  );
+
+  const canConfirm =
+    !isPreviewing &&
+    !previewError &&
+    !isSubmitting &&
+    (forceFullUpload ? Boolean(analysis && analysis.validFilesCount > 0) : Boolean(preview) && !hasNoChanges);
 
   const triggerConfirm = () => {
     if (!canConfirm) return;
@@ -224,10 +235,64 @@ const CommitMessageModal: React.FC<{
               <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-2.5 text-red-400 leading-relaxed">
                 {previewError}
               </div>
+            ) : hasNoChanges && !forceFullUpload ? (
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-amber-700 dark:text-amber-300 leading-relaxed flex items-start gap-2.5">
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-500" />
+                <div className="space-y-1">
+                  <p className="font-semibold text-amber-800 dark:text-amber-200">
+                    No changes detected — already up to date
+                  </p>
+                  <p className="text-[11px] opacity-95">
+                    This folder has already been uploaded and all{' '}
+                    <strong className="font-mono">{indexDiff?.unchangedFiles.length ?? fileCount}</strong>{' '}
+                    files match the latest commit. A duplicate upload is not needed unless you enable{' '}
+                    <strong>Force Full Upload</strong> below.
+                  </p>
+                </div>
+              </div>
+            ) : forceFullUpload && analysis ? (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground">Full upload payload ({analysis.validFilesCount} files)</span>
+                  <span className="font-mono font-semibold text-foreground">{formatBytesToMb(analysis.rawBytes)}</span>
+                </div>
+                {analysis.largestFile && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">Largest single file</span>
+                    <span className="font-mono text-muted-foreground truncate max-w-[210px]" title={analysis.largestFile.path}>
+                      {formatBytesToMb(analysis.largestFile.size)}
+                    </span>
+                  </div>
+                )}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground">Upload mode</span>
+                  <span className="font-mono font-semibold text-blue-400">
+                    {analysis.estimatedChunkCount <= 1
+                      ? '1 chunk (direct upload)'
+                      : `~${analysis.estimatedChunkCount} chunks (re-indexed full upload)`}
+                  </span>
+                </div>
+                <div className="border-t border-border/50 pt-2 mt-0.5 flex items-center justify-between gap-2">
+                  <span className="font-medium text-foreground">Total to compress &amp; upload</span>
+                  <span className="font-mono font-bold text-emerald-400">~{formatBytesToMb(analysis.rawBytes)}</span>
+                </div>
+                <p className="text-[11px] text-muted-foreground/90 leading-relaxed">
+                  Force Full Upload is enabled — all {analysis.validFilesCount} valid files will be compressed and uploaded as a fresh commit.
+                </p>
+                {analysis.skippedFilesCount > 0 && (
+                  <p className="text-[11px] text-muted-foreground/80">
+                    Skipped {analysis.skippedFilesCount} ignored files (e.g. node_modules, dist, .git).
+                  </p>
+                )}
+              </>
             ) : preview ? (
               <>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-muted-foreground">Original size ({preview.validFilesCount} files)</span>
+                  <span className="text-muted-foreground">
+                    {indexDiff?.hasPreviousIndex && !forceFullUpload
+                      ? `Delta payload (${preview.validFilesCount} changed ${preview.validFilesCount === 1 ? 'file' : 'files'})`
+                      : `Original size (${preview.validFilesCount} files)`}
+                  </span>
                   <span className="font-mono font-semibold text-foreground">{formatBytesToMb(preview.rawBytes)}</span>
                 </div>
                 {preview.largestFile && (
@@ -552,9 +617,24 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
         if (controller.signal.aborted || previewSeqRef.current !== seq) return;
         setPendingDiff(diff);
 
-        // Step 3: Compress in dedicated Web Worker with live progress & cancel support
-        const res = await prepareUploadArchive(files, {
-          analysis,
+        // Step 3: Compress ONLY Added + Modified files when a previous index exists
+        // (Force Full Upload will re-zip all files on confirm if checked).
+        // If 0 files changed, skip zipping to avoid an empty-archive error; the modal
+        // shows an "already up to date" warning unless Force Full Upload is enabled.
+        if (diff.hasPreviousIndex && diff.addedFiles.length === 0 && diff.modifiedFiles.length === 0) {
+          setPendingPreview(null);
+          return;
+        }
+
+        const filesForArchive = diff.hasPreviousIndex
+          ? [...diff.addedFiles, ...diff.modifiedFiles].map((item) => ({
+              path: item.path,
+              file: item.file,
+            }))
+          : files;
+
+        const res = await prepareUploadArchive(filesForArchive, {
+          ...(diff.hasPreviousIndex ? {} : { analysis }),
           signal: controller.signal,
           onProgress: (p) => {
             if (!controller.signal.aborted && previewSeqRef.current === seq) {
@@ -660,7 +740,14 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
       }
     });
 
-    await startUpload(prepared ? [] : (filesToUpload ?? []), message, prepared, diff, forceFullUpload);
+    const useFullRezip = forceFullUpload && Boolean(diff?.hasPreviousIndex && diff.unchangedFiles.length > 0);
+    await startUpload(
+      useFullRezip || !prepared ? (filesToUpload ?? []) : [],
+      message,
+      useFullRezip ? undefined : prepared,
+      diff,
+      forceFullUpload,
+    );
   };
 
   const handleCommitCancel = () => {
