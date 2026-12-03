@@ -72,7 +72,7 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
   const [refreshingCommit, setRefreshingCommit] = useState(false);
   const [busyType, setBusyType] = useState<RepoCommitLinkType | null>(null);
   const [copiedType, setCopiedType] = useState<RepoCommitLinkType | null>(null);
-  const [copiedSnippet, setCopiedSnippet] = useState<'curl' | 'json' | 'restore' | 'chunked' | null>(null);
+  const [copiedSnippet, setCopiedSnippet] = useState<string | null>(null);
   const [revealUploadUrl, setRevealUploadUrl] = useState(false);
   const [showDownloadUsage, setShowDownloadUsage] = useState(false);
   const [showUsage, setShowUsage] = useState(false);
@@ -212,8 +212,9 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
     setTimeout(() => setCopiedType(null), 2000);
   };
 
-  const handleCopySnippet = async (text: string, key: 'curl' | 'json' | 'restore' | 'chunked') => {
-    await navigator.clipboard.writeText(text);
+  const handleCopySnippet = async (text: string, key: string) => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard) return;
+    await navigator.clipboard.writeText(text).catch(() => undefined);
     setCopiedSnippet(key);
     setTimeout(() => setCopiedSnippet(null), 2000);
   };
@@ -224,7 +225,9 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
   const downloadUrl = downloadLink
     ? `${supabaseUrl}/functions/v1/repo-commit-download?repo_id=${repoId}&token=${downloadLink.token}`
     : '';
+  const commitDownloadUrl = downloadUrl ? `${downloadUrl}&commit=<hash>` : '';
   const restoreUrl = downloadUrl ? `${downloadUrl}&action=restore` : '';
+  const indexUrl = downloadUrl ? `${downloadUrl}&action=index` : '';
   const uploadUrl = uploadLink
     ? `${supabaseUrl}/functions/v1/repo-commit-upload?repo_id=${repoId}&token=${uploadLink.token}`
     : '';
@@ -427,56 +430,104 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
                 <button
                   type="button"
                   onClick={() => setShowDownloadUsage((v) => !v)}
+                  aria-expanded={showDownloadUsage}
                   className="flex w-full items-center justify-between px-4 py-2 text-[11px] font-semibold text-muted-foreground hover:text-foreground hover:bg-muted/30 transition"
                 >
                   <span className="flex items-center gap-1.5">
                     <Terminal className="h-3.5 w-3.5" />
-                    Restore Mode &amp; Commit Query Examples (same URL)
+                    Direct Download Modes, Query Examples &amp; HTTP Headers (same URL)
                   </span>
                   <ChevronDown
-                    className={cn('h-3.5 w-3.5 transition-transform', showDownloadUsage && 'rotate-180')}
+                    className={cn('h-3.5 w-3.5 transition-transform duration-200', showDownloadUsage && 'rotate-180')}
                   />
                 </button>
 
-                {showDownloadUsage && (
-                  <div className="px-4 pb-4 pt-2 space-y-3 border-t border-border/30 bg-muted/10">
-                    <div>
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                          List All Commits (Restore Mode JSON)
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopySnippet(restoreUrl, 'restore')}
-                          className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground"
-                        >
-                          {copiedSnippet === 'restore' ? (
-                            <>
-                              <Check className="h-2.5 w-2.5 text-emerald-500" />
-                              Copied
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="h-2.5 w-2.5" />
-                              Copy URL
-                            </>
-                          )}
-                        </button>
+                <div
+                  className={cn(
+                    'grid transition-all duration-200 ease-out',
+                    showDownloadUsage ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0',
+                  )}
+                >
+                  <div className="overflow-hidden">
+                    <div className="px-4 pb-4 pt-2 space-y-3 border-t border-border/30 bg-muted/10">
+                      {[
+                        {
+                          key: 'dl-latest',
+                          label: '1. Download Latest Commit (.zip)',
+                          url: downloadUrl,
+                          color: 'text-emerald-400',
+                          desc: 'Streams the latest commit archive as .zip while excluding all Private files and folders.',
+                        },
+                        {
+                          key: 'dl-commit',
+                          label: '2. Download Specific Commit (&commit=<hash>)',
+                          url: commitDownloadUrl,
+                          color: 'text-blue-300',
+                          desc: 'Streams a specific commit archive by commit_hash (7–40 hex characters) with Private filtering.',
+                        },
+                        {
+                          key: 'restore',
+                          label: '3. Restore Mode — List Commits (?action=restore)',
+                          url: restoreUrl,
+                          color: 'text-purple-300',
+                          desc: 'Returns JSON list of available commits. Also accepts &restore=true, &mode=restore, header x-action: restore, or POST {"action":"restore"}.',
+                        },
+                        {
+                          key: 'dl-index',
+                          label: '4. Commit File Index (?action=index)',
+                          url: indexUrl,
+                          color: 'text-amber-300',
+                          desc: 'Returns the commit file index JSON (supports &commit=<hash>&action=index) with Private files stripped.',
+                        },
+                      ].map((item) => (
+                        <div key={item.key}>
+                          <div className="flex items-center justify-between mb-1">
+                            <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                              {item.label}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopySnippet(item.url, item.key)}
+                              className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground"
+                            >
+                              {copiedSnippet === item.key ? (
+                                <>
+                                  <Check className="h-2.5 w-2.5 text-emerald-500" />
+                                  Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-2.5 w-2.5" />
+                                  Copy URL
+                                </>
+                              )}
+                            </button>
+                          </div>
+                          <pre className={cn('rounded-md bg-[#0d1117] border border-white/10 p-2.5 text-[10px] font-mono overflow-x-auto', item.color)}>
+                            {item.url}
+                          </pre>
+                          <p className="mt-1 text-[10px] text-muted-foreground leading-relaxed">
+                            {item.desc}
+                          </p>
+                        </div>
+                      ))}
+
+                      <div>
+                        <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground mb-1">
+                          Direct Download HTTP Headers (repo-commit-download)
+                        </p>
+                        <div className="rounded-md border border-border/50 bg-[#0d1117] p-2.5 font-mono text-[10px] text-slate-300 space-y-1 overflow-x-auto">
+                          <div>
+                            <span className="text-blue-400">Request Headers:</span> Authorization: Bearer &lt;apdl_...&gt; | x-download-token: &lt;apdl_...&gt; | apikey | Content-Type | x-action: restore | index | file
+                          </div>
+                          <div className="text-emerald-300">
+                            <span className="text-emerald-400">Response Headers:</span> Content-Type (application/zip | application/json | application/octet-stream) · Content-Disposition · Content-Length · X-Commit-Hash · X-AP-Commit-Hash · X-AP-Storage-Mode · X-AP-Chunk-Count · X-AP-Archive-Size · X-AP-Private-Filtered · X-AP-Has-Index · X-AP-Action (restore | index | file) · X-AP-Commit-Count · X-AP-File-Count · X-AP-File-Path · X-AP-Origin-Commit
+                          </div>
+                        </div>
                       </div>
-                      <pre className="rounded-md bg-[#0d1117] border border-white/10 p-2.5 text-[10px] font-mono text-emerald-400 overflow-x-auto">
-                        {restoreUrl}
-                      </pre>
-                      <p className="mt-1.5 text-[11px] text-muted-foreground leading-relaxed">
-                        Also accepts <code className="font-mono">&amp;restore=true</code>, header{' '}
-                        <code className="font-mono">x-action: restore</code>, or{' '}
-                        <code className="font-mono">POST</code> JSON{' '}
-                        <code className="font-mono">{`{"action":"restore"}`}</code>. Download any
-                        specific commit from the returned list using{' '}
-                        <code className="font-mono">&amp;commit=&lt;hash&gt;</code>.
-                      </p>
                     </div>
                   </div>
-                )}
+                </div>
               </div>
             )}
           </div>
@@ -712,6 +763,7 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
             <button
               type="button"
               onClick={() => setShowHeadersRef((v) => !v)}
+              aria-expanded={showHeadersRef}
               className="flex w-full items-center justify-between px-4 py-3 text-xs font-semibold text-muted-foreground hover:text-foreground hover:bg-muted/30 transition"
             >
               <span className="flex items-center gap-2">
@@ -719,36 +771,54 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
                 HTTP Headers Reference (Direct Upload &amp; Direct Download)
               </span>
               <ChevronDown
-                className={cn('h-3.5 w-3.5 transition-transform', showHeadersRef && 'rotate-180')}
+                className={cn('h-3.5 w-3.5 transition-transform duration-200', showHeadersRef && 'rotate-180')}
               />
             </button>
 
-            {showHeadersRef && (
-              <div className="border-t border-border/40 px-4 py-3 space-y-3 text-[11px] bg-muted/10">
-                <div>
-                  <p className="font-semibold text-foreground mb-1">
-                    Direct Upload Request Headers (<code className="font-mono text-purple-400">repo-commit-upload</code>)
-                  </p>
-                  <div className="rounded-md border border-border/50 bg-[#0d1117] p-2.5 font-mono text-[10px] text-slate-300 space-y-0.5 overflow-x-auto">
-                    <div>x-upload-token: &lt;apul_...&gt; | x-commit-message: &lt;ascii&gt; | x-commit-hash: &lt;7-40 hex&gt;</div>
-                    <div>x-action: chunk | finalize | abort · x-chunk-index: 0..N-1 · x-total-chunks: N · x-total-size: bytes</div>
-                    <div>x-parent-commit: &lt;hash&gt; (optional parent for File Index diff) · x-upload-mode: incremental | full</div>
+            <div
+              className={cn(
+                'grid transition-all duration-200 ease-out',
+                showHeadersRef ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0',
+              )}
+            >
+              <div className="overflow-hidden">
+                <div className="border-t border-border/40 px-4 py-3 space-y-3 text-[11px] bg-muted/10">
+                  <div>
+                    <p className="font-semibold text-foreground mb-1">
+                      Direct Upload Request Headers (<code className="font-mono text-purple-400">repo-commit-upload</code>)
+                    </p>
+                    <div className="rounded-md border border-border/50 bg-[#0d1117] p-2.5 font-mono text-[10px] text-slate-300 space-y-0.5 overflow-x-auto">
+                      <div>x-upload-token: &lt;apul_...&gt; | Authorization: Bearer &lt;apul_...&gt; | x-commit-message: &lt;ascii&gt; | x-commit-hash: &lt;7-40 hex&gt;</div>
+                      <div>x-action: chunk | finalize | abort · x-chunk-index: 0..N-1 · x-total-chunks: N · x-total-size: bytes</div>
+                      <div>x-parent-commit: &lt;hash&gt; (optional parent for File Index diff) · x-upload-mode: incremental | full</div>
+                    </div>
                   </div>
-                </div>
 
-                <div>
-                  <p className="font-semibold text-foreground mb-1">
-                    Direct Upload &amp; Direct Download Response Headers
-                  </p>
-                  <div className="rounded-md border border-border/50 bg-[#0d1117] p-2.5 font-mono text-[10px] text-emerald-300 space-y-0.5 overflow-x-auto">
-                    <div>X-AP-Upload-Status: chunk-received | committed | aborted · X-AP-Commit-Hash / X-Commit-Hash</div>
-                    <div>X-AP-Storage-Mode: direct | merged | chunked | legacy · X-AP-Chunk-Count · X-AP-Archive-Size</div>
-                    <div>X-AP-File-Count · X-AP-Added-Count · X-AP-Modified-Count · X-AP-Unchanged-Count · X-AP-Index-Path</div>
-                    <div>X-AP-Private-Filtered: true | false · X-AP-Has-Index: true | false · X-AP-Action: restore · X-AP-Commit-Count</div>
+                  <div>
+                    <p className="font-semibold text-foreground mb-1">
+                      Direct Download Request Headers (<code className="font-mono text-emerald-400">repo-commit-download</code>)
+                    </p>
+                    <div className="rounded-md border border-border/50 bg-[#0d1117] p-2.5 font-mono text-[10px] text-slate-300 space-y-0.5 overflow-x-auto">
+                      <div>Authorization: Bearer &lt;apdl_...&gt; | x-download-token: &lt;apdl_...&gt; | apikey | Content-Type</div>
+                      <div>x-action: restore | index | file (alternative to ?action=... query parameter)</div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <p className="font-semibold text-foreground mb-1">
+                      Direct Upload &amp; Direct Download Response Headers
+                    </p>
+                    <div className="rounded-md border border-border/50 bg-[#0d1117] p-2.5 font-mono text-[10px] text-emerald-300 space-y-0.5 overflow-x-auto">
+                      <div>X-AP-Upload-Status: chunk-received | committed | aborted · X-AP-Commit-Hash / X-Commit-Hash</div>
+                      <div>X-AP-Storage-Mode: direct | merged | chunked | legacy · X-AP-Chunk-Count · X-AP-Archive-Size</div>
+                      <div>X-AP-File-Count · X-AP-Added-Count · X-AP-Modified-Count · X-AP-Unchanged-Count · X-AP-Index-Path</div>
+                      <div>X-AP-Private-Filtered: true | false · X-AP-Has-Index: true | false · X-AP-Action: restore | index | file · X-AP-Commit-Count</div>
+                      <div>Content-Disposition · Content-Length · X-AP-File-Path · X-AP-Origin-Commit</div>
+                    </div>
                   </div>
                 </div>
               </div>
-            )}
+            </div>
           </div>
         </div>
       )}

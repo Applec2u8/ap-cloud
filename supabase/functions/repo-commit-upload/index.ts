@@ -33,7 +33,7 @@ const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Authorization, apikey, Content-Type, x-upload-token, x-commit-message, x-action, x-commit-hash, x-chunk-index, x-total-chunks, x-total-size, x-parent-commit, x-upload-mode',
+    'Authorization, apikey, Content-Type, x-upload-token, x-commit-message, x-action, x-commit-hash, x-chunk-index, x-total-chunks, x-total-size, x-parent-commit, x-base-commit, x-upload-mode',
   'Access-Control-Expose-Headers':
     'X-AP-Upload-Status, X-AP-Commit-Hash, X-AP-Storage-Mode, X-AP-Archive-Size, X-AP-Chunk-Index, X-AP-Chunk-Count, X-AP-File-Count, X-AP-Added-Count, X-AP-Modified-Count, X-AP-Unchanged-Count, X-AP-Index-Path',
 };
@@ -805,12 +805,13 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    const uploadMode: 'delta' | 'full' =
+    let uploadMode: 'delta' | 'full' =
       rawUploadMode === 'delta' ||
       parsedJsonBody?.delta === true ||
       (inheritedPaths !== null && inheritedPaths.length > 0)
         ? 'delta'
         : 'full';
+    let formParentCommitHint = '';
 
     // ── Mode 0A: Fetch latest File Index (?action=index) via apul_ token ────
     if (effectiveAction === 'index') {
@@ -1219,8 +1220,17 @@ Deno.serve(async (req: Request) => {
       // 2b. Extract File Index from exact ZIP Central Directory (handles > 50 MB / multi-chunk CD)
       const parentCommitHint = normalizeCommitHash(
         url.searchParams.get('parent_commit') ??
+          url.searchParams.get('base_commit') ??
+          url.searchParams.get('base_commit_hash') ??
           req.headers.get('x-parent-commit') ??
-          (typeof parsedJsonBody?.parent_commit_hash === 'string' ? parsedJsonBody.parent_commit_hash : ''),
+          req.headers.get('x-base-commit') ??
+          (typeof parsedJsonBody?.parent_commit_hash === 'string'
+            ? parsedJsonBody.parent_commit_hash
+            : typeof parsedJsonBody?.base_commit_hash === 'string'
+              ? parsedJsonBody.base_commit_hash
+              : typeof parsedJsonBody?.base_commit === 'string'
+                ? parsedJsonBody.base_commit
+                : ''),
       ) || null;
       let parsedEntries: ParsedZipEntryMeta[] = [];
       try {
@@ -1323,6 +1333,45 @@ Deno.serve(async (req: Request) => {
       const hashField = formData.get('commit_hash');
       if (typeof hashField === 'string' && hashField.trim()) {
         customHash = hashField.trim();
+      }
+      const modeField = formData.get('upload_mode') ?? formData.get('mode');
+      if (typeof modeField === 'string' && modeField.trim().toLowerCase() === 'delta') {
+        uploadMode = 'delta';
+      }
+      const parentField =
+        formData.get('base_commit_hash') ??
+        formData.get('base_commit') ??
+        formData.get('parent_commit_hash') ??
+        formData.get('parent_commit');
+      if (typeof parentField === 'string' && parentField.trim()) {
+        formParentCommitHint = parentField.trim();
+      }
+      const inheritField = formData.get('inherited_paths');
+      if (typeof inheritField === 'string' && inheritField.trim()) {
+        try {
+          const parsed = JSON.parse(inheritField);
+          if (Array.isArray(parsed)) {
+            inheritedPaths = parsed.filter((p: unknown): p is string => typeof p === 'string' && p.length > 0);
+            if (inheritedPaths.length > 0) uploadMode = 'delta';
+          }
+        } catch {
+          // ignore malformed inherited_paths form field
+        }
+      }
+      const hashesField = formData.get('file_hashes');
+      if (typeof hashesField === 'string' && hashesField.trim()) {
+        try {
+          const parsed = JSON.parse(hashesField) as Record<string, unknown>;
+          if (parsed && typeof parsed === 'object') {
+            for (const [p, h] of Object.entries(parsed)) {
+              if (typeof p === 'string' && isSha256Hex(h)) {
+                clientSha256Map.set(p, h.toLowerCase());
+              }
+            }
+          }
+        } catch {
+          // ignore malformed file_hashes form field
+        }
       }
 
       const uploadedFiles: { path: string; file: File }[] = [];
@@ -1456,8 +1505,18 @@ Deno.serve(async (req: Request) => {
     // 6b. Build & save File Index from ZIP Central Directory + SHA-256
     const parentCommitHint = normalizeCommitHash(
       url.searchParams.get('parent_commit') ??
+        url.searchParams.get('base_commit') ??
+        url.searchParams.get('base_commit_hash') ??
         req.headers.get('x-parent-commit') ??
-        (typeof parsedJsonBody?.parent_commit_hash === 'string' ? parsedJsonBody.parent_commit_hash : ''),
+        req.headers.get('x-base-commit') ??
+        formParentCommitHint ??
+        (typeof parsedJsonBody?.parent_commit_hash === 'string'
+          ? parsedJsonBody.parent_commit_hash
+          : typeof parsedJsonBody?.base_commit_hash === 'string'
+            ? parsedJsonBody.base_commit_hash
+            : typeof parsedJsonBody?.base_commit === 'string'
+              ? parsedJsonBody.base_commit
+              : ''),
     ) || null;
     const singleEntries = parseZipCentralDirectory(zipBytes);
     const serverShaMap = await computeZipEntrySha256Map(zipBytes);

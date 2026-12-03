@@ -1,6 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { MonitorSmartphone, Check, X } from 'lucide-react';
 import {
+  checkAdminAccess,
   ensureDeviceTokenRegistered,
   getCachedDeviceTokenName,
   subscribeDeviceTokenName,
@@ -15,19 +17,39 @@ interface DeviceTokenBadgeProps {
  * Clicking/tapping copies the token_name to clipboard, and on mobile (< sm)
  * expands an overlay across the header so the full token_name is readable.
  */
+const DOUBLE_TAP_WINDOW_MS = 320;
+const SINGLE_TAP_DELAY_MS = 280;
+
 const DeviceTokenBadge: React.FC<DeviceTokenBadgeProps> = ({ className = '' }) => {
+  const navigate = useNavigate();
   const [tokenName, setTokenName] = useState<string | null>(() => getCachedDeviceTokenName());
   const [copied, setCopied] = useState(false);
   const [mobileExpanded, setMobileExpanded] = useState(false);
+  const [hasAdminAccess, setHasAdminAccess] = useState(false);
+  const lastTapTimeRef = useRef<number>(0);
+  const singleClickTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
     const unsubscribe = subscribeDeviceTokenName((nextName) => {
       setTokenName(nextName);
     });
-    if (!getCachedDeviceTokenName()) {
-      void ensureDeviceTokenRegistered();
-    }
-    return unsubscribe;
+    void (async () => {
+      const token = await ensureDeviceTokenRegistered();
+      if (!token || cancelled) return;
+      const access = await checkAdminAccess(token);
+      if (!cancelled) {
+        setHasAdminAccess(access.allowed === true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unsubscribe();
+      if (singleClickTimerRef.current !== null) {
+        window.clearTimeout(singleClickTimerRef.current);
+        singleClickTimerRef.current = null;
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -49,11 +71,43 @@ const DeviceTokenBadge: React.FC<DeviceTokenBadgeProps> = ({ className = '' }) =
     }).catch(() => undefined);
   };
 
-  const handleBadgeClick = () => {
+  const runSingleClickAction = () => {
     copyTokenName();
     if (typeof window !== 'undefined' && window.innerWidth < 640) {
       setMobileExpanded(true);
     }
+  };
+
+  const handleBadgeClick = () => {
+    if (!hasAdminAccess) {
+      runSingleClickAction();
+      return;
+    }
+
+    const now = Date.now();
+    if (lastTapTimeRef.current > 0 && now - lastTapTimeRef.current <= DOUBLE_TAP_WINDOW_MS) {
+      if (singleClickTimerRef.current !== null) {
+        window.clearTimeout(singleClickTimerRef.current);
+        singleClickTimerRef.current = null;
+      }
+      lastTapTimeRef.current = 0;
+
+      if (typeof window !== 'undefined' && window.confirm('ต้องการเข้าไปยังหน้า Admin (/cloud-admin) หรือไม่?')) {
+        setMobileExpanded(false);
+        navigate('/cloud-admin');
+      }
+      return;
+    }
+
+    lastTapTimeRef.current = now;
+    if (singleClickTimerRef.current !== null) {
+      window.clearTimeout(singleClickTimerRef.current);
+    }
+    singleClickTimerRef.current = window.setTimeout(() => {
+      singleClickTimerRef.current = null;
+      lastTapTimeRef.current = 0;
+      runSingleClickAction();
+    }, SINGLE_TAP_DELAY_MS);
   };
 
   return (
@@ -61,7 +115,11 @@ const DeviceTokenBadge: React.FC<DeviceTokenBadgeProps> = ({ className = '' }) =
       <button
         type="button"
         onClick={handleBadgeClick}
-        title={`Browser Token Name: ${tokenName} (click to copy)`}
+        title={
+          hasAdminAccess
+            ? `Browser Token Name: ${tokenName} (click to copy, double-click for Admin)`
+            : `Browser Token Name: ${tokenName} (click to copy)`
+        }
         className={`inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-muted/60 px-2.5 py-1 text-[11px] sm:text-xs font-medium text-foreground/90 transition hover:bg-muted max-w-[130px] sm:max-w-[260px] shrink-0 dark:border-white/15 dark:bg-white/[0.06] dark:hover:bg-white/10 ${className}`}
       >
         {copied ? (

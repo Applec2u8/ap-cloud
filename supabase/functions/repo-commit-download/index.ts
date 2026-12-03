@@ -16,11 +16,34 @@ import { unzipSync, zipSync } from 'https://esm.sh/fflate@0.8.2';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type, x-download-token, x-action',
   'Access-Control-Expose-Headers':
-    'Content-Disposition, Content-Length, X-Commit-Hash, X-AP-Commit-Hash, X-AP-Storage-Mode, X-AP-Chunk-Count, X-AP-Archive-Size, X-AP-File-Count, X-AP-Added-Count, X-AP-Modified-Count, X-AP-Unchanged-Count, X-AP-Private-Filtered, X-AP-Has-Index, X-AP-Action, X-AP-Commit-Count',
+    'Content-Disposition, Content-Length, X-Commit-Hash, X-AP-Commit-Hash, X-AP-Storage-Mode, X-AP-Chunk-Count, X-AP-Archive-Size, X-AP-File-Count, X-AP-Added-Count, X-AP-Modified-Count, X-AP-Unchanged-Count, X-AP-Private-Filtered, X-AP-Has-Index, X-AP-Action, X-AP-Commit-Count, X-AP-File-Path, X-AP-Origin-Commit',
 };
+
+function sanitizeRequestedPath(rawPath: string): string | null {
+  if (!rawPath || rawPath.includes('\0')) return null;
+  const normalized = rawPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
+  if (!normalized) return null;
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length === 0 || parts.some((p) => p === '.' || p === '..')) return null;
+  return parts.join('/');
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const buf =
+    bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? (bytes.buffer as ArrayBuffer)
+      : (bytes.slice().buffer as ArrayBuffer);
+  const digest = await crypto.subtle.digest('SHA-256', buf);
+  const arr = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < arr.length; i++) {
+    hex += arr[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
 
 function sanitizeHeaderValue(val: unknown): string {
   return String(val ?? '')
@@ -74,7 +97,7 @@ Deno.serve(async (req: Request) => {
     return new Response('ok', { headers: corsHeaders });
   }
 
-  if (req.method !== 'GET' && req.method !== 'POST') {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'POST') {
     return jsonError('Method Not Allowed', 405);
   }
 
@@ -106,17 +129,19 @@ Deno.serve(async (req: Request) => {
     const bodyAction = typeof bodyJson?.action === 'string' ? bodyJson.action.trim().toLowerCase() : '';
     const bodyRestore = bodyJson?.restore === true || bodyJson?.restore === 'true';
 
+    const effectiveAction = actionParam || modeParam || headerAction || bodyAction;
+
     const isRestoreMode =
-      actionParam === 'restore' ||
-      modeParam === 'restore' ||
+      effectiveAction === 'restore' ||
       restoreParam === 'true' ||
       restoreParam === '1' ||
-      headerAction === 'restore' ||
-      bodyAction === 'restore' ||
       bodyRestore;
 
-    if (req.method === 'POST' && !isRestoreMode) {
-      return jsonError('POST is only supported for restore mode (send {"action": "restore"})', 405);
+    const isIndexMode = effectiveAction === 'index';
+    const isFileMode = effectiveAction === 'file';
+
+    if (req.method === 'POST' && !isRestoreMode && !isIndexMode && !isFileMode) {
+      return jsonError('POST is only supported for restore, index, or file mode', 405);
     }
 
     // Accept token from query param, custom header, Bearer header, or POST JSON body
@@ -171,14 +196,35 @@ Deno.serve(async (req: Request) => {
 
     // ── Mode 2: Restore (list all commits for this repository) ────────────────
     if (isRestoreMode) {
-      const { data: commitRows, error: commitsErr } = await supabase
+      let commitRows: {
+        id: string;
+        commit_hash: string;
+        message: string | null;
+        created_at: string;
+        archive_size?: number | null;
+        storage_mode?: string | null;
+        chunk_count?: number | null;
+      }[] | null = null;
+
+      const { data: fullRows, error: fullErr } = await supabase
         .from('commits')
-        .select('id, commit_hash, message, created_at')
+        .select('id, commit_hash, message, created_at, archive_size, storage_mode, chunk_count')
         .eq('repo_id', repoId)
         .order('created_at', { ascending: false });
 
-      if (commitsErr) {
-        return jsonError(`Failed to load commits: ${commitsErr.message}`, 500);
+      if (fullErr) {
+        // Fallback for older schemas missing archive_size / storage_mode / chunk_count
+        const { data: minRows, error: minErr } = await supabase
+          .from('commits')
+          .select('id, commit_hash, message, created_at')
+          .eq('repo_id', repoId)
+          .order('created_at', { ascending: false });
+        if (minErr) {
+          return jsonError(`Failed to load commits: ${minErr.message}`, 500);
+        }
+        commitRows = minRows ?? [];
+      } else {
+        commitRows = fullRows ?? [];
       }
 
       // Update last_used_at (non-blocking)
@@ -189,16 +235,31 @@ Deno.serve(async (req: Request) => {
         .then(() => undefined, (e) => console.error('last_used_at update err:', e));
 
       const baseDownloadUrl = `${supabaseUrl}/functions/v1/repo-commit-download?repo_id=${repoId}&token=${encodeURIComponent(token)}`;
-      const list = (commitRows ?? []).map((c, idx) => ({
-        id: c.id,
-        commit_hash: c.commit_hash,
-        short_hash: c.commit_hash.slice(0, 7),
-        message: c.message,
-        created_at: c.created_at,
-        is_latest: idx === 0,
-        download_query: `&commit=${c.commit_hash}`,
-        download_url: `${baseDownloadUrl}&commit=${encodeURIComponent(c.commit_hash)}`,
-      }));
+      const list = (commitRows ?? []).map((c, idx) => {
+        const sizeBytes =
+          typeof c.archive_size === 'number' && Number.isFinite(c.archive_size) && c.archive_size >= 0
+            ? c.archive_size
+            : 0;
+        const chunkCount =
+          typeof c.chunk_count === 'number' && Number.isFinite(c.chunk_count) && c.chunk_count > 0
+            ? c.chunk_count
+            : 1;
+        return {
+          id: c.id,
+          commit_hash: c.commit_hash,
+          hash: c.commit_hash,
+          short_hash: c.commit_hash.slice(0, 7),
+          message: c.message ?? '',
+          created_at: c.created_at,
+          size_bytes: sizeBytes,
+          archive_size: sizeBytes,
+          storage_mode: c.storage_mode ?? 'direct',
+          chunk_count: chunkCount,
+          is_latest: idx === 0,
+          download_query: `&commit=${c.commit_hash}`,
+          download_url: `${baseDownloadUrl}&commit=${encodeURIComponent(c.commit_hash)}`,
+        };
+      });
 
       return jsonResponse(
         {
@@ -269,17 +330,22 @@ Deno.serve(async (req: Request) => {
     }
     const hasPrivate = Object.values(visibilityMap).some((v) => v === false);
 
-    // Optional: read file-index.json once (supports delta inheritance + rich response headers)
+    // Optional: read file-index.json once (supports index mode, single-file mode, delta inheritance, & headers)
     interface ParsedFileIndexEntry {
       path?: string;
+      size_bytes?: number;
+      status?: string;
+      content_hash?: string;
       storage_source?: string;
       origin_commit_hash?: string;
     }
     interface ParsedFileIndex {
       storage_mode?: string;
       chunk_count?: number;
+      parent_commit_hash?: string | null;
       summary?: {
         total_files?: number;
+        total_size_bytes?: number;
         added_count?: number;
         modified_count?: number;
         unchanged_count?: number;
@@ -337,6 +403,160 @@ Deno.serve(async (req: Request) => {
       }
       return unzipSync(merged);
     };
+
+    // ── Mode 3: Index (?action=index or &commit=<hash>&action=index) ────────
+    if (isIndexMode) {
+      supabase
+        .from('repo_commit_links')
+        .update({ last_used_at: new Date().toISOString() })
+        .eq('id', linkRow.id)
+        .then(() => undefined, (e) => console.error('last_used_at update err:', e));
+
+      interface PublicIndexFileItem {
+        path: string;
+        size_bytes: number;
+        sha256: string | null;
+        content_hash: string | null;
+        status: string;
+        inherited: boolean;
+        origin_commit_hash: string;
+      }
+
+      const allFiles: PublicIndexFileItem[] = [];
+      if (parsedIdx && Array.isArray(parsedIdx.files)) {
+        for (const entry of parsedIdx.files) {
+          const entryPath = typeof entry.path === 'string' ? entry.path : '';
+          if (!entryPath) continue;
+          if (hasPrivate && !getEffectiveVisibility(entryPath, visibilityMap)) continue;
+
+          const isInherited =
+            entry.status === 'unchanged' || entry.storage_source === 'source_commit';
+          const rawHash = typeof entry.content_hash === 'string' ? entry.content_hash.trim() : '';
+          const sha256 = /^[a-f0-9]{64}$/i.test(rawHash) ? rawHash.toLowerCase() : null;
+
+          allFiles.push({
+            path: entryPath,
+            size_bytes:
+              typeof entry.size_bytes === 'number' && Number.isFinite(entry.size_bytes)
+                ? entry.size_bytes
+                : 0,
+            sha256,
+            content_hash: rawHash || null,
+            status: entry.status ?? (isInherited ? 'unchanged' : 'added'),
+            inherited: isInherited,
+            origin_commit_hash:
+              typeof entry.origin_commit_hash === 'string' && entry.origin_commit_hash
+                ? entry.origin_commit_hash
+                : commitRow.commit_hash,
+          });
+        }
+      } else {
+        // Legacy commit without file-index.json — synthesize from archive
+        const entries = await downloadArchiveEntries(commitRow.commit_hash);
+        for (const [name, bytes] of Object.entries(entries)) {
+          if (!name || name.endsWith('/')) continue;
+          if (hasPrivate && !getEffectiveVisibility(name, visibilityMap)) continue;
+          const hash = await sha256Hex(bytes);
+          allFiles.push({
+            path: name,
+            size_bytes: bytes.byteLength,
+            sha256: hash,
+            content_hash: hash,
+            status: 'added',
+            inherited: false,
+            origin_commit_hash: commitRow.commit_hash,
+          });
+        }
+      }
+
+      const changedFiles = allFiles.filter((f) => !f.inherited);
+      const inheritedFiles = allFiles.filter((f) => f.inherited);
+      const totalSizeBytes = allFiles.reduce((sum, f) => sum + f.size_bytes, 0);
+
+      return jsonResponse(
+        {
+          mode: 'index',
+          repository_id: repo.id,
+          repository_name: repo.name,
+          commit_hash: commitRow.commit_hash,
+          parent_commit_hash: parsedIdx?.parent_commit_hash ?? null,
+          has_index: Boolean(parsedIdx),
+          private_filtered: hasPrivate,
+          total_files: allFiles.length,
+          changed_count: changedFiles.length,
+          inherited_count: inheritedFiles.length,
+          total_size_bytes: totalSizeBytes,
+          files: allFiles,
+          changed: changedFiles,
+          inherited: inheritedFiles,
+        },
+        200,
+        {
+          'X-AP-Action': 'index',
+          'X-Commit-Hash': commitRow.commit_hash,
+          'X-AP-Commit-Hash': commitRow.commit_hash,
+          'X-AP-Has-Index': parsedIdx ? 'true' : 'false',
+          'X-AP-File-Count': String(allFiles.length),
+        },
+      );
+    }
+
+    // ── Mode 4: Single File Raw Binary (?action=file&path=...) ──────────────
+    if (isFileMode) {
+      const rawFilePath =
+        url.searchParams.get('path') ??
+        (typeof bodyJson?.path === 'string' ? bodyJson.path : '');
+      const cleanPath = sanitizeRequestedPath(rawFilePath);
+      if (!cleanPath) {
+        return jsonError('Missing or invalid file path parameter', 400);
+      }
+
+      if (hasPrivate && !getEffectiveVisibility(cleanPath, visibilityMap)) {
+        return jsonError('Forbidden — requested file is private', 403);
+      }
+
+      let targetCommitHash = commitRow.commit_hash;
+      if (parsedIdx && Array.isArray(parsedIdx.files)) {
+        const entry = parsedIdx.files.find((e) => e.path === cleanPath);
+        if (!entry) {
+          return jsonError(`File not found in commit ${commitRow.commit_hash}: ${cleanPath}`, 404);
+        }
+        if (entry.storage_source === 'source_commit' && entry.origin_commit_hash) {
+          targetCommitHash = entry.origin_commit_hash;
+        }
+      }
+
+      const archiveEntries = await downloadArchiveEntries(targetCommitHash);
+      const fileBytes = archiveEntries[cleanPath];
+      if (!fileBytes) {
+        return jsonError(`File bytes not found in archive for: ${cleanPath}`, 404);
+      }
+
+      supabase
+        .from('repo_commit_links')
+        .update({ last_used_at: new Date().toISOString() })
+        .eq('id', linkRow.id)
+        .then(() => undefined, (e) => console.error('last_used_at update err:', e));
+
+      const baseName = cleanPath.split('/').pop() || 'file';
+      const fileHeaders: Record<string, string> = {
+        ...corsHeaders,
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': sanitizeHeaderValue(`inline; filename="${baseName}"`),
+        'Content-Length': String(fileBytes.byteLength),
+        'Cache-Control': 'no-store',
+        'X-Commit-Hash': sanitizeHeaderValue(commitRow.commit_hash),
+        'X-AP-Commit-Hash': sanitizeHeaderValue(commitRow.commit_hash),
+        'X-AP-Action': 'file',
+        'X-AP-File-Path': sanitizeHeaderValue(cleanPath),
+        'X-AP-Origin-Commit': sanitizeHeaderValue(targetCommitHash),
+      };
+
+      return new Response(req.method === 'HEAD' ? null : fileBytes, {
+        status: 200,
+        headers: fileHeaders,
+      });
+    }
 
     const inheritedEntries =
       parsedIdx?.files?.filter(
@@ -504,17 +724,19 @@ Deno.serve(async (req: Request) => {
       .eq('id', linkRow.id)
       .then(() => undefined, (e) => console.error('last_used_at update err:', e));
 
-    supabase
-      .from('download_logs')
-      .insert({
-        repository_id: repoId,
-        download_type: 'source_code',
-        version: commitRow.commit_hash,
-        device_type: 'API/Direct',
-        browser_os: ua.slice(0, 120),
-        user_ip: ip,
-      })
-      .then(() => undefined, (e) => console.error('download_logs insert err:', e));
+    if (req.method !== 'HEAD') {
+      supabase
+        .from('download_logs')
+        .insert({
+          repository_id: repoId,
+          download_type: 'source_code',
+          version: commitRow.commit_hash,
+          device_type: 'API/Direct',
+          browser_os: ua.slice(0, 120),
+          user_ip: ip,
+        })
+        .then(() => undefined, (e) => console.error('download_logs insert err:', e));
+    }
 
     const safeRepoName = repo.name.replace(/[^a-zA-Z0-9._-]/g, '_');
     const shortHash = commitRow.commit_hash.slice(0, 7);
@@ -567,7 +789,7 @@ Deno.serve(async (req: Request) => {
     if (indexModifiedCount) responseHeaders['X-AP-Modified-Count'] = sanitizeHeaderValue(indexModifiedCount);
     if (indexUnchangedCount) responseHeaders['X-AP-Unchanged-Count'] = sanitizeHeaderValue(indexUnchangedCount);
 
-    return new Response(responseBody, {
+    return new Response(req.method === 'HEAD' ? null : responseBody, {
       status: 200,
       headers: responseHeaders,
     });

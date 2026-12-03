@@ -6,7 +6,7 @@ import {
   Link as LinkIcon, Copy, Check, Plus, Pencil, Trash2,
   Loader2, AlertTriangle, CheckCircle2, X, ExternalLink,
   Zap, ChevronRight, Upload, Globe2, FileJson,
-  ChevronDown, Eye, ShieldAlert
+  ChevronDown, Eye, ShieldAlert, Terminal,
 } from 'lucide-react';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -479,16 +479,23 @@ interface AliasRowProps {
 }
 
 const AliasRow: React.FC<AliasRowProps> = ({ alias, repoId, onEdit, onDeleted, isAdmin }) => {
-  const [copied, setCopied] = useState<'alias' | 'target' | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
 
   // Detect whether target is a Supabase Storage JSON (alias-jsons bucket)
   const isStorageJson = alias.target_url.includes('/storage/v1/object/public/alias-jsons/');
 
   const publicUrl = `${supabaseUrl}/functions/v1/resolve-alias?repo_id=${repoId}&slug=${alias.slug}`;
+  const allReleasesUrl = `${publicUrl}&all=true`;
+  const byVersionUrl = `${publicUrl}&version=1.0.4`;
+  const byReleaseIdUrl = `${publicUrl}&release_id=<release_uuid>`;
+  const redirectUrl = `${publicUrl}&mode=redirect`;
+  const directDownloadUrl = `${supabaseUrl}/functions/v1/latest-version?repo_id=${repoId}&action=download`;
 
-  const copy = async (text: string, key: 'alias' | 'target') => {
-    await navigator.clipboard.writeText(text);
+  const copy = async (text: string, key: string) => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard) return;
+    await navigator.clipboard.writeText(text).catch(() => undefined);
     setCopied(key);
     setTimeout(() => setCopied(null), 2000);
   };
@@ -602,6 +609,121 @@ const AliasRow: React.FC<AliasRowProps> = ({ alias, repoId, onEdit, onDeleted, i
         <span className="text-[10px] text-muted-foreground shrink-0">
           {formatDate(alias.created_at)}
         </span>
+      </div>
+
+      {/* Inline Slide-Down Usage & HTTP Headers Panel */}
+      <div className="border-t border-border/40">
+        <button
+          type="button"
+          onClick={() => setShowDetails((v) => !v)}
+          aria-expanded={showDetails}
+          className="flex w-full items-center justify-between px-3 py-2 text-[11px] font-semibold text-muted-foreground hover:text-foreground hover:bg-muted/30 transition"
+        >
+          <span className="flex items-center gap-1.5">
+            <Terminal className="h-3.5 w-3.5 text-blue-500" />
+            Usage Guide, Revert Parameters &amp; HTTP Headers
+          </span>
+          <ChevronDown
+            className={cn('h-3.5 w-3.5 transition-transform duration-200', showDetails && 'rotate-180')}
+          />
+        </button>
+
+        <div
+          className={cn(
+            'grid transition-all duration-200 ease-out',
+            showDetails ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0',
+          )}
+        >
+          <div className="overflow-hidden">
+            <div className="px-3 pb-3.5 pt-2.5 space-y-3 border-t border-border/30 bg-muted/10 text-[11px]">
+              <div className="space-y-2">
+                {[
+                  {
+                    key: 'latest',
+                    label: '1. Latest Version (Default Proxy JSON)',
+                    desc: 'Returns the latest public release JSON (or proxies the configured Target URL).',
+                    url: publicUrl,
+                    color: 'text-emerald-400',
+                  },
+                  {
+                    key: 'all',
+                    label: '2. List All Public Releases (&all=true)',
+                    desc: 'Returns all public releases sorted newest-first with id, version, size, released_at, notes, and url.',
+                    url: allReleasesUrl,
+                    color: 'text-blue-300',
+                  },
+                  {
+                    key: 'version',
+                    label: '3. Specific Version / Revert (&version=<ver> or &release_id=<id>)',
+                    desc: 'Fetch a specific public release for rollback/revert (supports optional v prefix).',
+                    url: `${byVersionUrl}\n${byReleaseIdUrl}`,
+                    color: 'text-purple-300',
+                  },
+                  {
+                    key: 'redirect',
+                    label: '4. Redirect Mode (&mode=redirect)',
+                    desc: 'Responds with HTTP 302 redirecting directly to the target/release download URL.',
+                    url: redirectUrl,
+                    color: 'text-amber-300',
+                  },
+                  {
+                    key: 'download',
+                    label: '5. Direct Binary Download (?action=download)',
+                    desc: 'Redirects (302) directly to the release file and logs download_logs. Combine with &release_id=<id> or &version=<ver> for specific versions.',
+                    url: `${directDownloadUrl}\n${directDownloadUrl}&version=1.0.4`,
+                    color: 'text-cyan-300',
+                  },
+                ].map((item) => (
+                  <div key={item.key}>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        {item.label}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void copy(item.url.split('\n')[0], item.key)}
+                        className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground shrink-0"
+                      >
+                        {copied === item.key ? (
+                          <>
+                            <Check className="h-2.5 w-2.5 text-emerald-500" />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-2.5 w-2.5" />
+                            Copy URL
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <pre className={cn('rounded-md bg-[#0d1117] border border-white/10 p-2 text-[10px] font-mono overflow-x-auto', item.color)}>
+                      {item.url}
+                    </pre>
+                    <p className="mt-1 text-[10px] text-muted-foreground">{item.desc}</p>
+                  </div>
+                ))}
+              </div>
+
+              <div>
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground mb-1">
+                  HTTP Headers (resolve-alias &amp; latest-version)
+                </p>
+                <div className="rounded-md border border-border/50 bg-[#0d1117] p-2.5 font-mono text-[10px] text-slate-300 space-y-1 overflow-x-auto">
+                  <div>
+                    <span className="text-blue-400">Allowed Request Headers:</span> Authorization, apikey, Content-Type
+                  </div>
+                  <div>
+                    <span className="text-slate-400">Forwarded / Logged Headers:</span> x-forwarded-for, x-real-ip, user-agent
+                  </div>
+                  <div className="text-emerald-300">
+                    <span className="text-emerald-400">Response Headers:</span> Content-Type: application/json · Cache-Control: public, max-age=60 (max-age=30 for &amp;all=true) · X-Alias-Slug · X-Alias-Repo · Location (HTTP 302 on mode=redirect / ?action=download)
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );
