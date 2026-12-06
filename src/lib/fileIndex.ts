@@ -129,6 +129,20 @@ export function invalidateCommitFileIndexCache(repoId?: string, commitHash?: str
   }
 }
 
+export function seedCommitFileIndexCache(
+  repoId: string,
+  commitHash: string,
+  index: CommitFileIndex,
+): void {
+  if (!repoId || !commitHash) return;
+  const cacheKey = `${repoId}/${commitHash}`;
+  if (fileIndexCache.size >= MAX_FILE_INDEX_CACHE) {
+    const oldestKey = fileIndexCache.keys().next().value;
+    if (oldestKey) fileIndexCache.delete(oldestKey);
+  }
+  fileIndexCache.set(cacheKey, index);
+}
+
 /**
  * Downloads `<repoId>/<commitHash>/file-index.json` from repo-storage or Google Drive.
  * Uses bounded in-memory session cache + in-flight deduplication.
@@ -320,10 +334,11 @@ export async function synthesizeLegacyFileIndex(params: {
 export async function compareFilesWithIndex(params: {
   localFiles: { path: string; file: File }[];
   prevIndex: CommitFileIndex | null;
+  keepMissingFromPrev?: boolean;
   onProgress?: (processed: number, total: number) => void;
   signal?: AbortSignal;
 }): Promise<FileIndexDiffResult> {
-  const { localFiles, prevIndex, onProgress, signal } = params;
+  const { localFiles, prevIndex, keepMissingFromPrev = false, onProgress, signal } = params;
   const prevMap = new Map<string, CommitFileIndexEntry>();
   if (prevIndex) {
     for (const entry of prevIndex.files) {
@@ -401,6 +416,28 @@ export async function compareFilesWithIndex(params: {
     if (now - lastYieldAt >= 16) {
       lastYieldAt = now;
       await new Promise<void>((r) => setTimeout(r, 0));
+    }
+  }
+
+  // When uploading individual files/photos on mobile (rather than a full project folder),
+  // carry forward all existing files from prevIndex that were not re-selected so they stay in the repo.
+  if (keepMissingFromPrev && prevIndex) {
+    const selectedPaths = new Set(localFiles.map((f) => f.path));
+    for (const prev of prevIndex.files) {
+      if (selectedPaths.has(prev.path)) continue;
+      const item: DiffFileItem = {
+        path: prev.path,
+        file: new File([], prev.path.split('/').pop() || 'file'),
+        sizeBytes: prev.size_bytes,
+        status: 'unchanged',
+        contentHash: prev.content_hash,
+        originCommitHash: prev.origin_commit_hash,
+        previousSizeBytes: prev.size_bytes,
+      };
+      items.push(item);
+      unchangedFiles.push(item);
+      totalProjectBytes += prev.size_bytes;
+      savedBytes += prev.size_bytes;
     }
   }
 

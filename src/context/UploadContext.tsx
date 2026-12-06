@@ -11,6 +11,7 @@ import {
 import {
   buildCommitFileIndex,
   saveCommitFileIndex,
+  seedCommitFileIndexCache,
   type FileIndexDiffResult,
 } from '../lib/fileIndex';
 import type { VisibilityMap } from '../hooks/useFileVisibility';
@@ -19,6 +20,7 @@ import { resolveUploadProvider } from '../lib/storageRouting';
 import {
   deleteDriveFiles,
   initDriveCommitUpload,
+  initDriveReleaseUpload,
   uploadBytesToDriveSession,
   uploadDriveSmallFile,
 } from '../lib/gdriveClient';
@@ -26,6 +28,7 @@ import {
   deleteMegaNodes,
   uploadCommitToMega,
   uploadMegaSmallFile,
+  uploadReleaseToMega,
 } from '../lib/megaClient';
 
 const LS_KEY = 'ap_cloud_upload_task_v1';
@@ -45,6 +48,7 @@ export type CommitStorageMode = 'direct' | 'merged' | 'chunked';
 
 export interface UploadTask {
   id: string;
+  kind?: 'commit' | 'release';
   repoId: string;
   repoName: string;
   owner: string;
@@ -65,6 +69,20 @@ export interface UploadTask {
   updatedAt: number;
 }
 
+export interface StartReleaseUploadParams {
+  repoId: string;
+  repoName: string;
+  owner: string;
+  appName: string;
+  version: string;
+  releaseNotes: string;
+  isPublic: boolean;
+  isLatest: boolean;
+  file: File;
+  supabaseStoragePath: string;
+  onSuccess?: () => void;
+}
+
 interface UploadContextValue {
   task: UploadTask | null;
   isActive: boolean;
@@ -78,6 +96,7 @@ interface UploadContextValue {
     forceFullUpload?: boolean;
     visibilityMap?: VisibilityMap;
   }) => Promise<void>;
+  startReleaseUpload: (params: StartReleaseUploadParams) => Promise<void>;
   cancelUpload: () => void;
   dismissTask: () => void;
 }
@@ -767,6 +786,7 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           }
           fileIndexSummary = builtIndex.summary as unknown as Record<string, unknown>;
           parentCommitHash = builtIndex.parent_commit_hash ?? null;
+          seedCommitFileIndexCache(repoId, commitHash, builtIndex);
         }
 
         const { error: commitErr } = await supabase.from('commits').insert({
@@ -1103,6 +1123,262 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [runChunkedPipeline, updateTask],
   );
 
+  const startReleaseUpload = useCallback(
+    async ({
+      repoId,
+      repoName,
+      owner,
+      appName,
+      version,
+      releaseNotes,
+      isPublic,
+      isLatest,
+      file,
+      supabaseStoragePath,
+      onSuccess,
+    }: StartReleaseUploadParams) => {
+      if (taskRef.current && isStatusActive(taskRef.current.status)) {
+        throw new Error('An upload is already in progress. Cancel or wait for it to finish.');
+      }
+
+      const tempId = `release_${Date.now()}`;
+      const cleanVersion = version.trim();
+      const safeName = file.name.replace(/\s+/g, '_');
+      const abortController = new AbortController();
+      abortControllerRef.current = abortController;
+
+      const baseTask: UploadTask = {
+        id: tempId,
+        kind: 'release',
+        repoId,
+        repoName,
+        owner,
+        commitMessage: `Release v${cleanVersion} (${safeName})`,
+        commitHash: cleanVersion,
+        fileCount: 1,
+        totalBytes: file.size,
+        totalChunks: 1,
+        uploadedChunks: 0,
+        storageMode: 'direct',
+        progress: 10,
+        status: 'uploading',
+        statusText: `Uploading release v${cleanVersion}...`,
+        error: null,
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      updateTask(baseTask);
+
+      let driveFileId: string | null = null;
+      let megaNodeId: string | null = null;
+
+      try {
+        const releaseProvider = resolveUploadProvider('releases');
+        let publicUrl = '';
+
+        if (releaseProvider === 'mega') {
+          const megaRes = await uploadReleaseToMega({
+            repoId,
+            version: cleanVersion,
+            filename: safeName,
+            file,
+            onProgress: (pct) => {
+              updateTask((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      progress: Math.min(85, 10 + Math.round(pct * 0.75)),
+                      statusText: `Uploading to MEGA (${pct}%)...`,
+                      updatedAt: Date.now(),
+                    }
+                  : prev,
+              );
+            },
+          });
+          megaNodeId = megaRes.file.nodeId;
+          publicUrl = `${supabaseUrl}/functions/v1/latest-version?repo_id=${encodeURIComponent(
+            repoId,
+          )}&action=download`;
+        } else if (releaseProvider === 'google_drive') {
+          const initRes = await initDriveReleaseUpload({
+            repoId,
+            version: cleanVersion,
+            filename: safeName,
+            totalSize: file.size,
+            mimeType: file.type || 'application/octet-stream',
+          });
+          const uploadedDrive = await uploadBytesToDriveSession({
+            sessionUrl: initRes.session_url,
+            data: file,
+            mimeType: file.type || 'application/octet-stream',
+            signal: abortController.signal,
+            onProgress: (pct) => {
+              updateTask((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      progress: Math.min(85, 10 + Math.round(pct * 0.75)),
+                      statusText: `Uploading to Drive (${pct}%)...`,
+                      updatedAt: Date.now(),
+                    }
+                  : prev,
+              );
+            },
+          });
+          driveFileId = uploadedDrive.id;
+          publicUrl = `${supabaseUrl}/functions/v1/latest-version?repo_id=${encodeURIComponent(
+            repoId,
+          )}&action=download`;
+        } else {
+          const token = await getFreshAccessToken();
+          const anonKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string;
+          await new Promise<void>((resolve, reject) => {
+            const req = new XMLHttpRequest();
+            req.open('POST', `${supabaseUrl}/storage/v1/object/updates/${supabaseStoragePath}`);
+            req.setRequestHeader('apikey', anonKey);
+            req.setRequestHeader('Authorization', `Bearer ${token}`);
+            req.setRequestHeader('x-upsert', 'true');
+            const onAbort = () => {
+              req.abort();
+              reject(new DOMException('Upload cancelled by user', 'AbortError'));
+            };
+            if (abortController.signal.aborted) {
+              onAbort();
+              return;
+            }
+            abortController.signal.addEventListener('abort', onAbort, { once: true });
+            req.upload.onprogress = (ev) => {
+              if (ev.lengthComputable && ev.total > 0) {
+                const pct = Math.round((ev.loaded / ev.total) * 100);
+                updateTask((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        progress: Math.min(85, 10 + Math.round(pct * 0.75)),
+                        statusText: `Uploading release (${pct}%)...`,
+                        updatedAt: Date.now(),
+                      }
+                    : prev,
+                );
+              }
+            };
+            req.onload = () => {
+              abortController.signal.removeEventListener('abort', onAbort);
+              if (req.status >= 200 && req.status < 300) resolve();
+              else reject(new Error(`Storage upload failed (${req.status}): ${req.responseText}`));
+            };
+            req.onerror = () => {
+              abortController.signal.removeEventListener('abort', onAbort);
+              reject(new Error('Network error during release upload'));
+            };
+            req.send(file);
+          });
+
+          const { data: urlData } = supabase.storage.from('updates').getPublicUrl(supabaseStoragePath);
+          publicUrl = urlData.publicUrl;
+        }
+
+        if (abortController.signal.aborted) {
+          throw new DOMException('Upload cancelled by user', 'AbortError');
+        }
+
+        updateTask((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'committing',
+                statusText: 'Saving release metadata...',
+                progress: 92,
+                updatedAt: Date.now(),
+              }
+            : prev,
+        );
+
+        const { data: inserted, error: dbError } = await supabase
+          .from('releases')
+          .insert({
+            app_name: appName.trim(),
+            version: cleanVersion,
+            filename: safeName,
+            size: file.size,
+            public_url: publicUrl,
+            release_notes: releaseNotes.trim() || null,
+            is_public: isPublic,
+            is_latest: false,
+            repository_id: repoId,
+            storage_provider: releaseProvider,
+            ...(driveFileId ? { drive_file_id: driveFileId } : {}),
+            ...(megaNodeId ? { mega_node_id: megaNodeId } : {}),
+          })
+          .select('id')
+          .single();
+
+        if (dbError) {
+          if (megaNodeId) await deleteMegaNodes([megaNodeId]).catch(() => undefined);
+          if (driveFileId) await deleteDriveFiles([driveFileId]).catch(() => undefined);
+          throw dbError;
+        }
+
+        if ((releaseProvider === 'google_drive' || releaseProvider === 'mega') && inserted?.id) {
+          const finalProxyUrl = `${supabaseUrl}/functions/v1/latest-version?repo_id=${encodeURIComponent(
+            repoId,
+          )}&action=download&release_id=${encodeURIComponent(inserted.id)}`;
+          await supabase.from('releases').update({ public_url: finalProxyUrl }).eq('id', inserted.id);
+        }
+
+        if (isLatest && inserted?.id) {
+          const { error: latestErr } = await supabase.rpc('set_latest_release_for_repo', {
+            target_release_id: inserted.id,
+            target_repo_id: repoId,
+          });
+          if (latestErr) throw latestErr;
+        }
+
+        updateTask((prev) =>
+          prev
+            ? {
+                ...prev,
+                uploadedChunks: 1,
+                progress: 100,
+                status: 'completed',
+                statusText: `Release v${cleanVersion} uploaded!`,
+                updatedAt: Date.now(),
+              }
+            : prev,
+        );
+
+        window.dispatchEvent(
+          new CustomEvent('ap-cloud:release-uploaded', {
+            detail: { repoId, version: cleanVersion },
+          }),
+        );
+        onSuccess?.();
+        abortControllerRef.current = null;
+      } catch (err: unknown) {
+        const isAbort =
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (err instanceof Error && err.message === 'Upload cancelled by user');
+        const msg = err instanceof Error ? err.message : 'Release upload failed.';
+        if (megaNodeId) await deleteMegaNodes([megaNodeId]).catch(() => undefined);
+        if (driveFileId) await deleteDriveFiles([driveFileId]).catch(() => undefined);
+        updateTask((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: isAbort ? 'cancelled' : 'error',
+                statusText: isAbort ? 'Upload cancelled.' : 'Release upload failed',
+                error: isAbort ? 'Upload cancelled by user.' : msg,
+                updatedAt: Date.now(),
+              }
+            : prev,
+        );
+        abortControllerRef.current = null;
+        if (!isAbort) throw err;
+      }
+    },
+    [updateTask],
+  );
+
   const cancelUpload = useCallback(() => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -1136,9 +1412,19 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const isActive = !!task && isStatusActive(task.status);
 
+  useEffect(() => {
+    if (!isActive) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isActive]);
+
   return (
     <UploadContext.Provider
-      value={{ task, isActive, startFolderUpload, cancelUpload, dismissTask }}
+      value={{ task, isActive, startFolderUpload, startReleaseUpload, cancelUpload, dismissTask }}
     >
       {children}
     </UploadContext.Provider>

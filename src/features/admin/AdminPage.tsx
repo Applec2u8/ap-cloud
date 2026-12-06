@@ -1,6 +1,7 @@
-﻿import React, { useState, useCallback, useEffect, useRef } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import { supabase, supabaseUrl } from '@/supabaseClient';
+import { useUpload } from '@/context/UploadContext';
 import type { Release } from '@/supabaseClient';
 import type { Session } from '@supabase/supabase-js';
 import DropZone from '@/features/upload/components/DropZone';
@@ -13,13 +14,8 @@ import DatabaseTab from '@/features/admin/components/DatabaseTab';
 import NotFoundPage from '@/features/public/NotFoundPage';
 import { checkAdminAccess, ensureDeviceTokenRegistered } from '@/lib/deviceToken';
 import { deleteReleaseStorageSafely } from '@/lib/storageCleanup';
-import { resolveUploadProvider } from '@/lib/storageRouting';
-import {
-  deleteDriveFiles,
-  initDriveReleaseUpload,
-  uploadBytesToDriveSession,
-} from '@/lib/gdriveClient';
-import { deleteMegaNodes, uploadReleaseToMega } from '@/lib/megaClient';
+import { deleteDriveFiles } from '@/lib/gdriveClient';
+import { deleteMegaNodes } from '@/lib/megaClient';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -324,14 +320,17 @@ const AdminPanel: React.FC = () => {
       return next;
     });
   };
+  const { task: uploadTask, isActive: isAnyUploadActive, startReleaseUpload } = useUpload();
   const [file, setFile] = useState<File | null>(null);
   const [appName, setAppName] = useState('');
   const [version, setVersion] = useState('');
   const [releaseNotes, setReleaseNotes] = useState('');
   const [isPublic, setIsPublic] = useState(true);
   const [isLatest, setIsLatest] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [progress, setProgress] = useState(0);
+  const isAdminReleaseUploading =
+    isAnyUploadActive && uploadTask?.kind === 'release' && uploadTask?.owner === 'admin';
+  const uploading = isAdminReleaseUploading;
+  const progress = isAdminReleaseUploading ? (uploadTask?.progress ?? 0) : 0;
   const [releases, setReleases] = useState<Release[]>([]);
   const [loadingReleases, setLoadingReleases] = useState(true);
   const [updatingVisibilityId, setUpdatingVisibilityId] = useState<string | null>(null);
@@ -375,38 +374,6 @@ const AdminPanel: React.FC = () => {
     }
   }, []);
 
-  const uploadWithProgress = (path: string, uploadFile: File, onProgress: (value: number) => void) => {
-    const attempt = async (retryCount: number): Promise<void> => {
-      // Get the current session access token — this is the real JWT that proves
-      // the user is authenticated. Using the anon/publishable key here would
-      // bypass Storage RLS policies, so we MUST use the user's access_token.
-      const { data: sessionData } = await supabase.auth.getSession();
-      const accessToken = sessionData?.session?.access_token;
-      if (!accessToken) throw new Error('Not authenticated — please sign in again.');
-
-      return new Promise((resolve, reject) => {
-        const request = new XMLHttpRequest();
-        request.open('POST', `${supabaseUrl}/storage/v1/object/updates/${path}`);
-        request.setRequestHeader('apikey', import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string);
-        request.setRequestHeader('Authorization', `Bearer ${accessToken}`);
-        request.setRequestHeader('x-upsert', 'false');
-        request.upload.onprogress = (event) => {
-          if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 70));
-        };
-        request.onload = () => {
-          if (request.status >= 200 && request.status < 300) resolve();
-          else reject(new Error(request.responseText || `Storage upload failed (${request.status})`));
-        };
-        request.onerror = () => {
-          if (retryCount < 3) window.setTimeout(() => { void attempt(retryCount + 1).then(resolve).catch(reject); }, 1000 * (retryCount + 1));
-          else reject(new Error('Network connection lost. Upload could not be completed after 3 retries.'));
-        };
-        request.send(uploadFile);
-      });
-    };
-    return attempt(0);
-  };
-
   useEffect(() => {
     void fetchReleases();
     void fetchRepositories();
@@ -434,122 +401,36 @@ const AdminPanel: React.FC = () => {
       return;
     }
 
-    setUploading(true);
-    setProgress(10);
-
     try {
       const safeName = file.name.replace(/\s+/g, '_');
-      const releaseProvider = resolveUploadProvider('releases');
-      let publicUrl = '';
-      let driveFileId: string | null = null;
-      let megaNodeId: string | null = null;
-
-      if (releaseProvider === 'mega') {
-        const megaRes = await uploadReleaseToMega({
-          repoId: selectedRepoId,
-          version: version.trim(),
-          filename: safeName,
-          file,
-          onProgress: (pct) => setProgress(10 + Math.round(pct * 0.65)),
-        });
-        megaNodeId = megaRes.file.nodeId;
-        publicUrl = `${supabaseUrl}/functions/v1/latest-version?repo_id=${encodeURIComponent(
-          selectedRepoId,
-        )}&action=download`;
-        setProgress(80);
-      } else if (releaseProvider === 'google_drive') {
-        const initRes = await initDriveReleaseUpload({
-          repoId: selectedRepoId,
-          version: version.trim(),
-          filename: safeName,
-          totalSize: file.size,
-          mimeType: file.type || 'application/octet-stream',
-        });
-        const uploadedDrive = await uploadBytesToDriveSession({
-          sessionUrl: initRes.session_url,
-          data: file,
-          mimeType: file.type || 'application/octet-stream',
-          onProgress: (pct) => setProgress(10 + Math.round(pct * 0.65)),
-        });
-        driveFileId = uploadedDrive.id;
-        publicUrl = `${supabaseUrl}/functions/v1/latest-version?repo_id=${encodeURIComponent(
-          selectedRepoId,
-        )}&action=download`;
-        setProgress(80);
-      } else {
-        const storagePath = `${version.trim()}/${safeName}`;
-
-        // Upload to Supabase Storage
-        await uploadWithProgress(storagePath, file, (uploadProgress) => setProgress(10 + uploadProgress));
-        setProgress(65);
-
-        // Get public URL
-        const { data: urlData } = supabase.storage.from('updates').getPublicUrl(storagePath);
-        publicUrl = urlData.publicUrl;
-        setProgress(80);
-      }
-
-      // Insert into releases table — repository_id is REQUIRED to keep
-      // is_latest scoping correct across multiple repositories.
-      const { data: insertedRelease, error: dbError } = await supabase.from('releases').insert({
-        app_name: appName.trim(),
-        version: version.trim(),
-        filename: safeName,
-        size: file.size,
-        public_url: publicUrl,
-        release_notes: releaseNotes.trim() || null,
-        is_public: isPublic,
-        is_latest: false,
-        repository_id: selectedRepoId,
-        storage_provider: releaseProvider,
-        ...(driveFileId ? { drive_file_id: driveFileId } : {}),
-        ...(megaNodeId ? { mega_node_id: megaNodeId } : {}),
-      }).select('id').single();
-
-      if (dbError) {
-        if (megaNodeId) await deleteMegaNodes([megaNodeId]).catch(() => undefined);
-        if (driveFileId) await deleteDriveFiles([driveFileId]).catch(() => undefined);
-        throw dbError;
-      }
-
-      if ((releaseProvider === 'google_drive' || releaseProvider === 'mega') && insertedRelease?.id) {
-        const finalProxyUrl = `${supabaseUrl}/functions/v1/latest-version?repo_id=${encodeURIComponent(
-          selectedRepoId,
-        )}&action=download&release_id=${encodeURIComponent(insertedRelease.id)}`;
-        await supabase
-          .from('releases')
-          .update({ public_url: finalProxyUrl })
-          .eq('id', insertedRelease.id);
-      }
-      if (isLatest) {
-        // Use the repo-scoped RPC so only this repo's latest flag is cleared.
-        const { error: latestError } = await supabase.rpc('set_latest_release_for_repo', {
-          target_release_id: insertedRelease.id,
-          target_repo_id: selectedRepoId,
-        });
-        if (latestError) throw latestError;
-      }
-
-      setProgress(100);
-      showAlert('success', `✅ v${version.trim()} uploaded successfully!`);
-
-      // Reset form
-      setFile(null);
-      setAppName('');
-      setVersion('');
-      setReleaseNotes('');
-      setIsPublic(true);
-      setIsLatest(false);
-      setShowMobileUpload(false);
-      setTimeout(() => setProgress(0), 800);
-
-      fetchReleases();
+      const cleanVer = version.trim();
+      const targetRepoObj = repositories.find((r) => r.id === selectedRepoId);
+      await startReleaseUpload({
+        repoId: selectedRepoId,
+        repoName: targetRepoObj?.name ?? 'repository',
+        owner: 'admin',
+        appName: appName.trim(),
+        version: cleanVer,
+        releaseNotes,
+        isPublic,
+        isLatest,
+        file,
+        supabaseStoragePath: `${cleanVer}/${safeName}`,
+        onSuccess: () => {
+          showAlert('success', `✅ v${cleanVer} uploaded successfully!`);
+          setFile(null);
+          setAppName('');
+          setVersion('');
+          setReleaseNotes('');
+          setIsPublic(true);
+          setIsLatest(false);
+          setShowMobileUpload(false);
+          fetchReleases();
+        },
+      });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Upload failed. Please try again.';
       showAlert('error', message);
-      setProgress(0);
-    } finally {
-      setUploading(false);
     }
   };
 

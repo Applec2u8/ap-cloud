@@ -7,7 +7,7 @@ import UAParser from 'https://esm.sh/ua-parser-js@1.0.36';
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type',
+  'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type, x-client-info',
 };
 
 Deno.serve(async (req: Request) => {

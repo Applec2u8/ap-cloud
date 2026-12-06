@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
 import { useUpload } from '@/context/UploadContext';
 import { useRepo } from '@/context/RepoContext';
+import { supabase } from '@/supabaseClient';
 import { useFileVisibility } from '@/hooks/useFileVisibility';
 import {
   compareFilesWithIndex,
@@ -262,7 +263,14 @@ const CommitMessageModal: React.FC<{
                   </div>
                 )}
                 <div className="border-t border-border/50 pt-2 mt-0.5 flex items-center justify-between gap-2">
-                  <span className="font-medium text-foreground">Total sent to Supabase</span>
+                  <span className="font-medium text-foreground">
+                    Total sent to{' '}
+                    {resolveUploadProvider('source_zip') === 'mega'
+                      ? 'MEGA'
+                      : resolveUploadProvider('source_zip') === 'google_drive'
+                        ? 'Google Drive'
+                        : 'Supabase'}
+                  </span>
                   <span className="font-mono font-bold text-emerald-400">{formatBytesToMb(preview.zipBytes)}</span>
                 </div>
                 <p className="text-[11px] text-muted-foreground/90 leading-relaxed">
@@ -484,6 +492,10 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
   const [showCommitModal, setShowCommitModal] = useState(false);
   const [showSourcePicker, setShowSourcePicker] = useState(false);
 
+  const pendingFilesRef = useRef<{ path: string; file: File }[] | null>(null);
+  const showCommitModalRef = useRef(false);
+  const uploadKindRef = useRef<'folder' | 'files'>('folder');
+
   const folderInputRef = useRef<HTMLInputElement>(null);
   const filesInputRef = useRef<HTMLInputElement>(null);
   const galleryInputRef = useRef<HTMLInputElement>(null);
@@ -543,6 +555,8 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
     previewAbortRef.current = controller;
 
     const seq = ++previewSeqRef.current;
+    pendingFilesRef.current = files;
+    showCommitModalRef.current = true;
     setPendingFiles(files);
     setPendingAnalysis(null);
     setPendingDiff(null);
@@ -570,9 +584,23 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
           return;
         }
 
-        // Step 2: Compare against latest commit File Index (with legacy fallback)
+        // Step 2: Fetch the true latest HEAD commit & File Index (queries DB so recent mobile uploads are always seen)
         let prevIndex = null;
-        const headCommit = commits[0] ?? null;
+        let headCommit = commits[0] ?? null;
+        if (repoInfo) {
+          const { data: latestCommitRow } = await supabase
+            .from('commits')
+            .select('*')
+            .eq('repo_id', repoInfo.id)
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          if (latestCommitRow) {
+            headCommit = latestCommitRow as typeof headCommit;
+          }
+        }
+        if (controller.signal.aborted || previewSeqRef.current !== seq) return;
+
         if (repoInfo && headCommit) {
           prevIndex = await fetchCommitFileIndex(
             repoInfo.id,
@@ -591,9 +619,33 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
         }
         if (controller.signal.aborted || previewSeqRef.current !== seq) return;
 
+        // Avoid overwriting iOS generic camera filename ("image.jpg") across commits
+        let effectiveFiles = analysis.validFiles;
+        if (uploadKindRef.current === 'files' && prevIndex) {
+          const prevPaths = new Set(prevIndex.files.map((f) => f.path));
+          let renamed = false;
+          const nextFiles = effectiveFiles.map((item) => {
+            if (item.path.toLowerCase() === 'image.jpg' && prevPaths.has(item.path)) {
+              renamed = true;
+              let c = 2;
+              while (prevPaths.has(`image_${c}.jpg`)) c++;
+              const nextPath = `image_${c}.jpg`;
+              prevPaths.add(nextPath);
+              return { path: nextPath, file: item.file };
+            }
+            return item;
+          });
+          if (renamed) {
+            effectiveFiles = nextFiles;
+            pendingFilesRef.current = nextFiles;
+            setPendingFiles(nextFiles);
+          }
+        }
+
         const diff = await compareFilesWithIndex({
-          localFiles: analysis.validFiles,
+          localFiles: effectiveFiles,
           prevIndex,
+          keepMissingFromPrev: uploadKindRef.current === 'files',
           signal: controller.signal,
         });
         if (controller.signal.aborted || previewSeqRef.current !== seq) return;
@@ -613,7 +665,7 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
               path: item.path,
               file: item.file,
             }))
-          : files;
+          : effectiveFiles;
 
         const res = await prepareUploadArchive(filesForArchive, {
           provider: targetProvider,
@@ -689,7 +741,7 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
     }
   }, [uploading, isActive, openPreviewModal]);
 
-  const handleFileInput = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileInput = async (e: React.ChangeEvent<HTMLInputElement>, kind: 'folder' | 'files') => {
     if (!e.target.files || e.target.files.length === 0) return;
     setLocalError(null);
     const incoming = Array.from(e.target.files).map(f => {
@@ -697,18 +749,24 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
       return { path: parts.length > 1 ? parts.slice(1).join('/') : f.name, file: f };
     });
     e.target.value = '';
-    const merged = showCommitModal && pendingFiles
-      ? mergeBatchFiles(pendingFiles, incoming)
+    const isAppending = showCommitModalRef.current && Boolean(pendingFilesRef.current);
+    if (!isAppending) {
+      uploadKindRef.current = kind;
+    }
+    const merged = isAppending && pendingFilesRef.current
+      ? mergeBatchFiles(pendingFilesRef.current, incoming)
       : mergeBatchFiles([], incoming);
     openPreviewModal(merged);
   };
 
   const handleCommitConfirm = async (message: string, forceFullUpload: boolean) => {
     previewAbortRef.current = null;
+    showCommitModalRef.current = false;
     setShowCommitModal(false);
     const filesToUpload = pendingFiles;
     const prepared = pendingPreview ?? undefined;
     const diff = pendingDiff;
+    pendingFilesRef.current = null;
     setPendingFiles(null);
     setPendingAnalysis(null);
     setPendingDiff(null);
@@ -740,8 +798,10 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
     previewSeqRef.current++;
     previewAbortRef.current?.abort();
     previewAbortRef.current = null;
+    showCommitModalRef.current = false;
     setShowCommitModal(false);
     setIsPreviewing(false);
+    pendingFilesRef.current = null;
     setPendingFiles(null);
     setPendingAnalysis(null);
     setPendingDiff(null);
@@ -838,14 +898,14 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
                   webkitdirectory=""
                   directory=""
                   multiple
-                  onChange={handleFileInput}
+                  onChange={(e) => void handleFileInput(e, 'folder')}
                 />
                 <input
                   type="file"
                   ref={filesInputRef}
                   className="hidden"
                   multiple
-                  onChange={handleFileInput}
+                  onChange={(e) => void handleFileInput(e, 'files')}
                 />
                 <input
                   type="file"
@@ -853,7 +913,7 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
                   className="hidden"
                   accept="image/*,video/*"
                   multiple
-                  onChange={handleFileInput}
+                  onChange={(e) => void handleFileInput(e, 'files')}
                 />
                 <input
                   type="file"
@@ -861,7 +921,7 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
                   className="hidden"
                   accept="image/*"
                   capture="environment"
-                  onChange={handleFileInput}
+                  onChange={(e) => void handleFileInput(e, 'files')}
                 />
                 <div className={`mb-3 sm:mb-4 rounded-full p-3 sm:p-4 transition-colors ${isDragging ? 'bg-blue-500/15' : 'bg-muted'}`}>
                   <FolderArchive className={`h-7 w-7 sm:h-9 sm:w-9 transition-colors ${isDragging ? 'text-blue-400' : 'text-muted-foreground'}`} />
@@ -950,7 +1010,9 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
               <div className="rounded-lg border border-blue-500/15 bg-blue-500/5 px-3 py-2.5 sm:px-4 sm:py-3 flex gap-2.5 sm:gap-3 items-start">
                 <FileText className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-blue-400 flex-shrink-0 mt-0.5" />
                 <p className="text-[11px] sm:text-xs text-muted-foreground leading-relaxed">
-                  Archives up to 40 MB upload directly in one request; larger archives (&gt; 40 MB) split proportionally into chunks under the 50 MB quota. Single files over 50 MB are blocked.{' '}
+                  {resolveUploadProvider('source_zip') === 'mega'
+                    ? 'Uploading to MEGA: commits are saved as a single archive without the 50 MB Supabase chunk limit.'
+                    : 'Archives up to 40 MB upload directly in one request; larger archives (> 40 MB) split proportionally into chunks under the 50 MB quota. Single files over 50 MB are blocked.'}{' '}
                   <button type="button" onClick={() => setShowHelp(true)} className="text-blue-400 underline underline-offset-2">ap-cloud.json help</button>
                 </p>
               </div>

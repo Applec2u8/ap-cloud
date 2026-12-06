@@ -147,6 +147,97 @@ async function uploadWithXhr(options: {
   throw lastError ?? new Error('MEGA upload failed');
 }
 
+const MEGA_DIRECT_BODY_LIMIT_BYTES = 40 * 1024 * 1024;
+const MEGA_STAGE_PART_BYTES = 25 * 1024 * 1024;
+
+async function uploadStagedToMega(params: {
+  action: 'assemble-commit' | 'assemble-release';
+  repoId: string;
+  commitHash?: string;
+  version?: string;
+  filename: string;
+  stagePrefix: string;
+  data: Uint8Array | Blob;
+  totalSize: number;
+  token: string;
+  onProgress?: (percent: number, loaded: number, total: number) => void;
+  signal?: AbortSignal;
+}): Promise<string> {
+  const {
+    action, repoId, commitHash, version, filename, stagePrefix,
+    data, totalSize, token, onProgress, signal,
+  } = params;
+
+  const blob =
+    data instanceof Blob
+      ? data
+      : new Blob([data as unknown as BlobPart], { type: 'application/octet-stream' });
+
+  const totalChunks = Math.max(1, Math.ceil(blob.size / MEGA_STAGE_PART_BYTES));
+  const uploadedPaths: string[] = [];
+
+  try {
+    for (let i = 0; i < totalChunks; i++) {
+      if (signal?.aborted) {
+        throw new DOMException('Upload cancelled by user', 'AbortError');
+      }
+      const start = i * MEGA_STAGE_PART_BYTES;
+      const end = Math.min(blob.size, start + MEGA_STAGE_PART_BYTES);
+      const slice = blob.slice(start, end);
+      const partPath = `${stagePrefix}/part-${i}`;
+
+      await uploadWithXhr({
+        url: `${supabaseUrl}/storage/v1/object/repo-storage/${partPath}`,
+        token,
+        data: slice,
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'x-upsert': 'true',
+        },
+        signal,
+        onProgress: (_pct, loaded) => {
+          const overallLoaded = Math.min(totalSize, start + loaded);
+          const overallPct = Math.min(88, Math.round((overallLoaded / Math.max(1, totalSize)) * 88));
+          onProgress?.(overallPct, overallLoaded, totalSize);
+        },
+      });
+      uploadedPaths.push(partPath);
+    }
+
+    onProgress?.(90, totalSize, totalSize);
+    const assembleRes = await fetch(`${supabaseUrl}/functions/v1/mega-storage?action=${action}`, {
+      method: 'POST',
+      headers: {
+        apikey: ANON_KEY,
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      signal,
+      body: JSON.stringify({
+        repo_id: repoId,
+        commit_hash: commitHash,
+        version,
+        filename,
+        stage_prefix: stagePrefix,
+        total_chunks: totalChunks,
+        total_size: totalSize,
+      }),
+    });
+
+    if (!assembleRes.ok) {
+      const errText = await assembleRes.text().catch(() => '');
+      throw new Error(errText || `MEGA assemble failed (${assembleRes.status})`);
+    }
+    onProgress?.(100, totalSize, totalSize);
+    return await assembleRes.text();
+  } catch (err) {
+    if (uploadedPaths.length > 0) {
+      await supabase.storage.from('repo-storage').remove(uploadedPaths).catch(() => undefined);
+    }
+    throw err;
+  }
+}
+
 export async function uploadCommitToMega(params: {
   repoId: string;
   commitHash: string;
@@ -157,10 +248,32 @@ export async function uploadCommitToMega(params: {
   signal?: AbortSignal;
 }): Promise<{ repo_folder_id: string; commit_folder_id: string; file: MegaUploadedNode }> {
   const token = await requireAccessToken();
+  const filename = params.filename ?? 'source.zip';
+
+  if (params.totalSize > MEGA_DIRECT_BODY_LIMIT_BYTES) {
+    const rawText = await uploadStagedToMega({
+      action: 'assemble-commit',
+      repoId: params.repoId,
+      commitHash: params.commitHash,
+      filename,
+      stagePrefix: `${params.repoId}/${params.commitHash}/_mega_stage`,
+      data: params.data,
+      totalSize: params.totalSize,
+      token,
+      onProgress: params.onProgress,
+      signal: params.signal,
+    });
+    return JSON.parse(rawText) as {
+      repo_folder_id: string;
+      commit_folder_id: string;
+      file: MegaUploadedNode;
+    };
+  }
+
   const url = `${supabaseUrl}/functions/v1/mega-storage?action=upload-commit&repo_id=${encodeURIComponent(
     params.repoId,
   )}&commit_hash=${encodeURIComponent(params.commitHash)}&filename=${encodeURIComponent(
-    params.filename ?? 'source.zip',
+    filename,
   )}&total_size=${encodeURIComponent(String(params.totalSize))}`;
 
   const rawText = await uploadWithXhr({
@@ -187,6 +300,26 @@ export async function uploadReleaseToMega(params: {
   onProgress?: (percent: number, loaded: number, total: number) => void;
 }): Promise<{ repo_folder_id: string; release_folder_id: string; file: MegaUploadedNode }> {
   const token = await requireAccessToken();
+
+  if (params.file.size > MEGA_DIRECT_BODY_LIMIT_BYTES) {
+    const rawText = await uploadStagedToMega({
+      action: 'assemble-release',
+      repoId: params.repoId,
+      version: params.version,
+      filename: params.filename,
+      stagePrefix: `releases/${params.repoId}/${params.version}/_mega_stage`,
+      data: params.file,
+      totalSize: params.file.size,
+      token,
+      onProgress: params.onProgress,
+    });
+    return JSON.parse(rawText) as {
+      repo_folder_id: string;
+      release_folder_id: string;
+      file: MegaUploadedNode;
+    };
+  }
+
   const url = `${supabaseUrl}/functions/v1/mega-storage?action=upload-release&repo_id=${encodeURIComponent(
     params.repoId,
   )}&version=${encodeURIComponent(params.version)}&filename=${encodeURIComponent(

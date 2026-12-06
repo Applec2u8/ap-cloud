@@ -13,7 +13,7 @@ import { downloadMegaStream } from '../_shared/mega.ts';
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, OPTIONS',
-  'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type, Range',
+  'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type, Range, x-client-info',
   'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, Content-Disposition',
 };
 

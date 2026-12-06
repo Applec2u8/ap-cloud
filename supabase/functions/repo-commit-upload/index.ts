@@ -51,7 +51,7 @@ const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Authorization, apikey, Content-Type, x-upload-token, x-commit-message, x-action, x-commit-hash, x-chunk-index, x-total-chunks, x-total-size, x-parent-commit, x-base-commit, x-upload-mode, x-storage-provider',
+    'Authorization, apikey, Content-Type, x-client-info, x-upload-token, x-commit-message, x-action, x-commit-hash, x-chunk-index, x-total-chunks, x-total-size, x-parent-commit, x-base-commit, x-upload-mode, x-storage-provider',
   'Access-Control-Expose-Headers':
     'X-AP-Upload-Status, X-AP-Commit-Hash, X-AP-Storage-Mode, X-AP-Storage-Provider, X-AP-Archive-Size, X-AP-Chunk-Index, X-AP-Chunk-Count, X-AP-File-Count, X-AP-Added-Count, X-AP-Modified-Count, X-AP-Unchanged-Count, X-AP-Index-Path',
 };

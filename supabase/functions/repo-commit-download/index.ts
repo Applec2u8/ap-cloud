@@ -27,7 +27,7 @@ import {
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type, x-download-token, x-action, x-storage-provider',
+  'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type, x-client-info, x-download-token, x-action, x-storage-provider',
   'Access-Control-Expose-Headers':
     'Content-Disposition, Content-Length, X-Commit-Hash, X-AP-Commit-Hash, X-AP-Storage-Mode, X-AP-Storage-Provider, X-AP-Chunk-Count, X-AP-Archive-Size, X-AP-File-Count, X-AP-Added-Count, X-AP-Modified-Count, X-AP-Unchanged-Count, X-AP-Private-Filtered, X-AP-Has-Index, X-AP-Action, X-AP-Commit-Count, X-AP-File-Path, X-AP-Origin-Commit',
 };

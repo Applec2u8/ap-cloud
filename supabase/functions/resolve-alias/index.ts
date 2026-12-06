@@ -22,7 +22,7 @@ import { downloadMegaBytes } from '../_shared/mega.ts';
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, OPTIONS',
-  'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type',
+  'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type, x-client-info',
 };
 
 interface ReleaseRow {

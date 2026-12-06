@@ -450,6 +450,109 @@ serve(async (req) => {
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
     const action = queryAction || (typeof body.action === 'string' ? body.action.trim().toLowerCase() : '');
 
+    if (action === 'assemble-commit' || action === 'assemble-release') {
+      const repoId = typeof body.repo_id === 'string' ? body.repo_id.trim() : '';
+      const commitHash = typeof body.commit_hash === 'string' ? body.commit_hash.trim() : '';
+      const version = typeof body.version === 'string' ? body.version.trim() : '';
+      const filename = typeof body.filename === 'string' ? body.filename.trim() : 'source.zip';
+      const stagePrefix = typeof body.stage_prefix === 'string' ? body.stage_prefix.replace(/^\/+|\/+$/g, '').trim() : '';
+      const totalChunks = Number(body.total_chunks ?? 0);
+      const totalSize = Number(body.total_size ?? 0);
+
+      if (
+        !repoId ||
+        !stagePrefix ||
+        !Number.isInteger(totalChunks) ||
+        totalChunks <= 0 ||
+        !Number.isFinite(totalSize) ||
+        totalSize <= 0 ||
+        (action === 'assemble-commit' && !commitHash) ||
+        (action === 'assemble-release' && !version)
+      ) {
+        return jsonResponse({ error: 'Missing or invalid staged MEGA upload parameters' }, 400);
+      }
+
+      const partPaths = Array.from({ length: totalChunks }, (_, i) => `${stagePrefix}/part-${i}`);
+
+      const { data: repoRow } = await supabase
+        .from('repositories')
+        .select('mega_folder_id')
+        .eq('id', repoId)
+        .maybeSingle();
+
+      let repoFolderId = '';
+      let targetFolderId = '';
+      let targetFolder;
+
+      if (action === 'assemble-commit') {
+        const ensured = await ensureMegaCommitFolder(repoId, commitHash, repoRow?.mega_folder_id);
+        repoFolderId = ensured.repoFolderId;
+        targetFolderId = ensured.commitFolderId;
+        targetFolder = ensured.commitFolder;
+      } else {
+        const ensured = await ensureMegaReleaseFolder(repoId, version, repoRow?.mega_folder_id);
+        repoFolderId = ensured.repoFolderId;
+        targetFolderId = ensured.releaseFolderId;
+        targetFolder = ensured.releaseFolder;
+      }
+
+      if (repoRow && !repoRow.mega_folder_id && repoFolderId) {
+        await supabase.from('repositories').update({ mega_folder_id: repoFolderId }).eq('id', repoId);
+      }
+
+      const combinedStream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          try {
+            for (const partPath of partPaths) {
+              const { data: signedData, error: signErr } = await supabase.storage
+                .from('repo-storage')
+                .createSignedUrl(partPath, 600);
+              if (signErr || !signedData?.signedUrl) {
+                throw new Error(`Failed to sign staged part "${partPath}": ${signErr?.message ?? 'no URL'}`);
+              }
+              const partRes = await fetch(signedData.signedUrl);
+              if (!partRes.ok || !partRes.body) {
+                throw new Error(`Failed to fetch staged part "${partPath}" (${partRes.status})`);
+              }
+              const reader = partRes.body.getReader();
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.byteLength > 0) controller.enqueue(value);
+              }
+            }
+            controller.close();
+          } catch (streamErr) {
+            controller.error(streamErr);
+          }
+        },
+      });
+
+      try {
+        const uploaded = await uploadStreamToMega({
+          name: filename,
+          targetFolder,
+          stream: combinedStream,
+          sizeBytes: totalSize,
+        });
+        return jsonResponse({
+          success: true,
+          repo_folder_id: repoFolderId,
+          ...(action === 'assemble-commit'
+            ? { commit_folder_id: targetFolderId }
+            : { release_folder_id: targetFolderId }),
+          file: uploaded,
+        });
+      } catch (err) {
+        if (targetFolderId) {
+          await deleteMegaNode(targetFolderId).catch(() => undefined);
+        }
+        throw err;
+      } finally {
+        await supabase.storage.from('repo-storage').remove(partPaths).catch(() => undefined);
+      }
+    }
+
     if (action === 'upload-file') {
       const parentId = typeof body.parent_id === 'string' ? body.parent_id.trim() : '';
       const repoId = typeof body.repo_id === 'string' ? body.repo_id.trim() : '';
