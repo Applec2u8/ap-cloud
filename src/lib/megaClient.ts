@@ -187,18 +187,18 @@ function uploadChunkDirectToMegaUrl(options: {
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve(xhr.responseText);
       } else {
-        reject(new Error(xhr.responseText || `MEGA direct chunk upload failed (${xhr.status})`));
+        reject(new Error(xhr.responseText || `MEGA direct upload failed (${xhr.status})`));
       }
     };
 
     xhr.ontimeout = () => {
       signal?.removeEventListener('abort', onAbort);
-      reject(new Error('MEGA direct chunk upload timed out'));
+      reject(new Error('MEGA direct upload timed out'));
     };
 
     xhr.onerror = () => {
       signal?.removeEventListener('abort', onAbort);
-      reject(new Error('Network error during direct MEGA chunk upload'));
+      reject(new Error('Network error during direct MEGA upload'));
     };
 
     xhr.send(blob);
@@ -249,6 +249,7 @@ async function uploadDirectBrowserToMega(params: {
     repo_folder_id: string;
     target_folder_id: string;
   };
+  const safeUploadUrl = initData.upload_url.replace(/^http:\/\//i, 'https://');
 
   const blob =
     data instanceof Blob
@@ -268,7 +269,7 @@ async function uploadDirectBrowserToMega(params: {
       const plainBuf = new Uint8Array(await blob.slice(start, end).arrayBuffer());
       const encryptedChunk = await encryptor.encryptChunk(i, start, plainBuf);
 
-      const chunkUrl = `${initData.upload_url}/${start}`;
+      const chunkUrl = `${safeUploadUrl}/${start}`;
       const resText = await uploadChunkDirectToMegaUrl({
         url: chunkUrl,
         data: encryptedChunk,

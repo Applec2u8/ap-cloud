@@ -377,12 +377,12 @@ export async function initMegaDirectUpload(sizeBytes: number): Promise<string> {
   if (!storage.api?.request) {
     throw new Error('MEGA storage.api.request is unavailable');
   }
-  const res = await storage.api.request({ a: 'u', s: sizeBytes });
-  const uploadUrl = typeof res?.p === 'string' ? res.p : '';
-  if (!uploadUrl) {
+  const res = await storage.api.request({ a: 'u', s: sizeBytes, ssl: 2 });
+  const rawUploadUrl = typeof res?.p === 'string' ? res.p.trim() : '';
+  if (!rawUploadUrl) {
     throw new Error('MEGA did not return an upload URL');
   }
-  return uploadUrl;
+  return rawUploadUrl.replace(/^http:\/\//i, 'https://');
 }
 
 export async function completeMegaDirectUpload(options: {
