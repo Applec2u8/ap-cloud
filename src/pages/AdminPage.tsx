@@ -13,6 +13,13 @@ import DatabaseTab from '../components/DatabaseTab';
 import NotFoundPage from './NotFoundPage';
 import { checkAdminAccess, ensureDeviceTokenRegistered } from '../lib/deviceToken';
 import { deleteReleaseStorageSafely } from '../lib/storageCleanup';
+import { resolveUploadProvider } from '../lib/storageRouting';
+import {
+  deleteDriveFiles,
+  initDriveReleaseUpload,
+  uploadBytesToDriveSession,
+} from '../lib/gdriveClient';
+import { deleteMegaNodes, uploadReleaseToMega } from '../lib/megaClient';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -304,6 +311,19 @@ const AuthGate: React.FC = () => {
 // ─── Admin Panel ──────────────────────────────────────────────────────────────
 const AdminPanel: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'analytics' | 'repositories' | 'releases' | 'database'>('analytics');
+  const [visitedTabs, setVisitedTabs] = useState<Set<'analytics' | 'repositories' | 'releases' | 'database'>>(
+    () => new Set(['analytics']),
+  );
+
+  const handleTabChange = (tab: 'analytics' | 'repositories' | 'releases' | 'database') => {
+    setActiveTab(tab);
+    setVisitedTabs((prev) => {
+      if (prev.has(tab)) return prev;
+      const next = new Set(prev);
+      next.add(tab);
+      return next;
+    });
+  };
   const [file, setFile] = useState<File | null>(null);
   const [appName, setAppName] = useState('');
   const [version, setVersion] = useState('');
@@ -348,10 +368,12 @@ const AdminPanel: React.FC = () => {
       .order('name', { ascending: true });
     if (data) {
       setRepositories(data as { id: string; name: string }[]);
-      // Auto-select the first repo if none chosen yet
-      if (!selectedRepoId && data.length > 0) setSelectedRepoId(data[0].id);
+      // Auto-select the first repo if none chosen yet (functional update avoids double-fetch on mount)
+      if (data.length > 0) {
+        setSelectedRepoId((prev) => prev || data[0].id);
+      }
     }
-  }, [selectedRepoId]);
+  }, []);
 
   const uploadWithProgress = (path: string, uploadFile: File, onProgress: (value: number) => void) => {
     const attempt = async (retryCount: number): Promise<void> => {
@@ -417,15 +439,55 @@ const AdminPanel: React.FC = () => {
 
     try {
       const safeName = file.name.replace(/\s+/g, '_');
-      const storagePath = `${version.trim()}/${safeName}`;
+      const releaseProvider = resolveUploadProvider('releases');
+      let publicUrl = '';
+      let driveFileId: string | null = null;
+      let megaNodeId: string | null = null;
 
-      // Upload to Supabase Storage
-      await uploadWithProgress(storagePath, file, (uploadProgress) => setProgress(10 + uploadProgress));
-      setProgress(65);
+      if (releaseProvider === 'mega') {
+        const megaRes = await uploadReleaseToMega({
+          repoId: selectedRepoId,
+          version: version.trim(),
+          filename: safeName,
+          file,
+          onProgress: (pct) => setProgress(10 + Math.round(pct * 0.65)),
+        });
+        megaNodeId = megaRes.file.nodeId;
+        publicUrl = `${supabaseUrl}/functions/v1/latest-version?repo_id=${encodeURIComponent(
+          selectedRepoId,
+        )}&action=download`;
+        setProgress(80);
+      } else if (releaseProvider === 'google_drive') {
+        const initRes = await initDriveReleaseUpload({
+          repoId: selectedRepoId,
+          version: version.trim(),
+          filename: safeName,
+          totalSize: file.size,
+          mimeType: file.type || 'application/octet-stream',
+        });
+        const uploadedDrive = await uploadBytesToDriveSession({
+          sessionUrl: initRes.session_url,
+          data: file,
+          mimeType: file.type || 'application/octet-stream',
+          onProgress: (pct) => setProgress(10 + Math.round(pct * 0.65)),
+        });
+        driveFileId = uploadedDrive.id;
+        publicUrl = `${supabaseUrl}/functions/v1/latest-version?repo_id=${encodeURIComponent(
+          selectedRepoId,
+        )}&action=download`;
+        setProgress(80);
+      } else {
+        const storagePath = `${version.trim()}/${safeName}`;
 
-      // Get public URL
-      const { data: urlData } = supabase.storage.from('updates').getPublicUrl(storagePath);
-      setProgress(80);
+        // Upload to Supabase Storage
+        await uploadWithProgress(storagePath, file, (uploadProgress) => setProgress(10 + uploadProgress));
+        setProgress(65);
+
+        // Get public URL
+        const { data: urlData } = supabase.storage.from('updates').getPublicUrl(storagePath);
+        publicUrl = urlData.publicUrl;
+        setProgress(80);
+      }
 
       // Insert into releases table — repository_id is REQUIRED to keep
       // is_latest scoping correct across multiple repositories.
@@ -434,14 +496,31 @@ const AdminPanel: React.FC = () => {
         version: version.trim(),
         filename: safeName,
         size: file.size,
-        public_url: urlData.publicUrl,
+        public_url: publicUrl,
         release_notes: releaseNotes.trim() || null,
         is_public: isPublic,
         is_latest: false,
         repository_id: selectedRepoId,
+        storage_provider: releaseProvider,
+        ...(driveFileId ? { drive_file_id: driveFileId } : {}),
+        ...(megaNodeId ? { mega_node_id: megaNodeId } : {}),
       }).select('id').single();
 
-      if (dbError) throw dbError;
+      if (dbError) {
+        if (megaNodeId) await deleteMegaNodes([megaNodeId]).catch(() => undefined);
+        if (driveFileId) await deleteDriveFiles([driveFileId]).catch(() => undefined);
+        throw dbError;
+      }
+
+      if ((releaseProvider === 'google_drive' || releaseProvider === 'mega') && insertedRelease?.id) {
+        const finalProxyUrl = `${supabaseUrl}/functions/v1/latest-version?repo_id=${encodeURIComponent(
+          selectedRepoId,
+        )}&action=download&release_id=${encodeURIComponent(insertedRelease.id)}`;
+        await supabase
+          .from('releases')
+          .update({ public_url: finalProxyUrl })
+          .eq('id', insertedRelease.id);
+      }
       if (isLatest) {
         // Use the repo-scoped RPC so only this repo's latest flag is cleared.
         const { error: latestError } = await supabase.rpc('set_latest_release_for_repo', {
@@ -531,11 +610,17 @@ const AdminPanel: React.FC = () => {
     const release = releases.find((r) => r.id === id);
     if (!release) return;
 
-    // Safely delete from `updates` bucket (handles both releases/<repoId>/<ver>/<file> and <ver>/<file> + public_url)
-    await deleteReleaseStorageSafely(
-      { ...release, filename: release.filename || filename },
-      releases,
-    );
+    if (release.storage_provider === 'mega' && release.mega_node_id) {
+      await deleteMegaNodes([release.mega_node_id]).catch(() => undefined);
+    } else if (release.storage_provider === 'google_drive' && release.drive_file_id) {
+      await deleteDriveFiles([release.drive_file_id]).catch(() => undefined);
+    } else {
+      // Safely delete from `updates` bucket (handles both releases/<repoId>/<ver>/<file> and <ver>/<file> + public_url)
+      await deleteReleaseStorageSafely(
+        { ...release, filename: release.filename || filename },
+        releases,
+      );
+    }
 
     // Delete from DB
     await supabase.from('releases').delete().eq('id', id);
@@ -603,7 +688,7 @@ const AdminPanel: React.FC = () => {
             <div className="flex bg-muted/50 p-1 rounded-lg overflow-x-auto max-w-full">
               <button
                 type="button"
-                onClick={() => setActiveTab('analytics')}
+                onClick={() => handleTabChange('analytics')}
                 className={`px-3 sm:px-4 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-all whitespace-nowrap ${activeTab === 'analytics'
                   ? 'bg-background shadow-sm text-foreground'
                   : 'text-muted-foreground hover:text-foreground'
@@ -613,7 +698,7 @@ const AdminPanel: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab('repositories')}
+                onClick={() => handleTabChange('repositories')}
                 className={`px-3 sm:px-4 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-all whitespace-nowrap ${activeTab === 'repositories'
                   ? 'bg-background shadow-sm text-foreground'
                   : 'text-muted-foreground hover:text-foreground'
@@ -623,7 +708,7 @@ const AdminPanel: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab('releases')}
+                onClick={() => handleTabChange('releases')}
                 className={`px-3 sm:px-4 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-all whitespace-nowrap ${activeTab === 'releases'
                   ? 'bg-background shadow-sm text-foreground'
                   : 'text-muted-foreground hover:text-foreground'
@@ -633,7 +718,7 @@ const AdminPanel: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab('database')}
+                onClick={() => handleTabChange('database')}
                 className={`px-3 sm:px-4 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-all whitespace-nowrap ${activeTab === 'database'
                   ? 'bg-background shadow-sm text-foreground'
                   : 'text-muted-foreground hover:text-foreground'
@@ -872,12 +957,24 @@ const AdminPanel: React.FC = () => {
                 </div>
               </div>
             </div>
-          ) : activeTab === 'repositories' ? (
-            <RepositoriesTab />
-          ) : activeTab === 'database' ? (
-            <DatabaseTab />
-          ) : (
-            <AnalyticsTab />
+          ) : null}
+
+          {visitedTabs.has('repositories') && (
+            <div className={activeTab === 'repositories' ? '' : 'hidden'}>
+              <RepositoriesTab />
+            </div>
+          )}
+
+          {visitedTabs.has('database') && (
+            <div className={activeTab === 'database' ? '' : 'hidden'}>
+              <DatabaseTab />
+            </div>
+          )}
+
+          {visitedTabs.has('analytics') && (
+            <div className={activeTab === 'analytics' ? '' : 'hidden'}>
+              <AnalyticsTab />
+            </div>
           )}
         </div>
       </main>

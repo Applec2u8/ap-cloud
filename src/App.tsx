@@ -1,5 +1,5 @@
-import React, { useEffect } from 'react';
-import { BrowserRouter, Routes, Route, useLocation } from 'react-router-dom';
+import React, { useEffect, useRef } from 'react';
+import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import AdminPage from './pages/AdminPage';
 import DownloadPage from './pages/DownloadPage';
 import DirectDownloadPage from './pages/DirectDownloadPage';
@@ -19,16 +19,17 @@ import BackgroundUploadWidget from './components/BackgroundUploadWidget';
 import { ensureDeviceTokenRegistered } from './lib/deviceToken';
 
 /**
- * Centralizes device_token verification & synchronization at the top level of the app
- * across all routes (/, /cloud-admin/*, /repo/*, /404, etc.) on every page load,
- * refresh, and route navigation. Deduplicated by ensureDeviceTokenRegistered().
+ * Centralizes device_token verification & synchronization once per app session
+ * instead of re-firing RPCs on every route change.
  */
 const DeviceTokenSync: React.FC = () => {
-  const location = useLocation();
+  const syncedRef = useRef(false);
 
   useEffect(() => {
+    if (syncedRef.current) return;
+    syncedRef.current = true;
     void ensureDeviceTokenRegistered();
-  }, [location.pathname]);
+  }, []);
 
   return null;
 };

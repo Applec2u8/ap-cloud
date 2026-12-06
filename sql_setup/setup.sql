@@ -1,21 +1,23 @@
 -- ==============================================================================
--- AP-Cloud Complete Database Setup (Consolidated & Idempotent)
+-- AP-Cloud Final Unified Database Setup (Hybrid Storage: Supabase + Google Drive + MEGA)
 -- ==============================================================================
--- Consolidates all schemas, migrations, functions, triggers, indexes, buckets,
--- and RLS security policies from the sql_setup directory into a single script:
---   1. supabase_repositories_schema.sql
---   2. repo_category.sql
---   3. commit_size_metadata.sql & file_index_metadata.sql
---   4. supabase_schema.sql
---   5. supabase_schema_updates.sql
---   6. file_visibility.sql
---   7. repo_commit_links.sql
---   8. supabase_analytics_schema.sql & analytics_rls_fix.sql
---   9. repo_storage_limit.sql
---  10. rls_security_update.sql
+-- Version : AP-Cloud Final Unified Database Setup (Hybrid Storage: Supabase + Google Drive + MEGA)
+-- Created : 2026-12-06 15:12 (UTC+7)
+-- Status  : LATEST / CURRENT PRODUCTION SCHEMA
 --
--- Run this ENTIRE script in your Supabase SQL Editor.
--- Safe to run multiple times (idempotent).
+-- Description:
+--   ไฟล์นี้รวมโครงสร้างฐานข้อมูลของ AP-Cloud ทั้งหมดตั้งแต่วันแรกจนถึงอัปเดต
+--   Hybrid Storage ล่าสุดครบจบในไฟล์เดียว:
+--     - storage_provider รองรับ 'supabase', 'google_drive', 'mega'
+--     - คอลัมน์อ้างอิง Google Drive (drive_folder_id, drive_*_id)
+--     - คอลัมน์อ้างอิง MEGA (mega_folder_id, mega_*_node_id)
+--     - ตาราง, Indexes, Constraints, Triggers, RPC Functions, Storage Buckets และ RLS Policies
+--
+-- Safety & Idempotency:
+--   - ใช้ CREATE TABLE IF NOT EXISTS, ALTER TABLE ... ADD COLUMN IF NOT EXISTS,
+--     DROP CONSTRAINT IF EXISTS, CREATE INDEX IF NOT EXISTS, CREATE OR REPLACE FUNCTION,
+--     และ DROP POLICY IF EXISTS ทั้งหมด
+--   - รันบนฐานข้อมูลใหม่ตั้งแต่ศูนย์ได้ และรันซ้ำบนฐานข้อมูลเดิมได้โดยไม่กระทบข้อมูลเก่า
 -- ==============================================================================
 
 
@@ -23,72 +25,122 @@
 -- 1. Repositories Table & Category
 -- ══════════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS public.repositories (
-    id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name           TEXT NOT NULL,
-    description    TEXT,
-    visibility     TEXT DEFAULT 'public' CHECK (visibility IN ('public', 'private')),
-    default_branch TEXT DEFAULT 'main',
-    repo_type      TEXT NOT NULL DEFAULT 'project' CHECK (repo_type IN ('project', 'sync')),
-    created_at     TIMESTAMP WITH TIME ZONE DEFAULT now(),
-    updated_at     TIMESTAMP WITH TIME ZONE DEFAULT now()
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name            TEXT NOT NULL,
+    description     TEXT,
+    visibility      TEXT DEFAULT 'public' CHECK (visibility IN ('public', 'private')),
+    default_branch  TEXT DEFAULT 'main',
+    repo_type       TEXT NOT NULL DEFAULT 'project' CHECK (repo_type IN ('project', 'sync')),
+    drive_folder_id TEXT,
+    mega_folder_id  TEXT,
+    created_at      TIMESTAMP WITH TIME ZONE DEFAULT now(),
+    updated_at      TIMESTAMP WITH TIME ZONE DEFAULT now()
 );
 
 ALTER TABLE public.repositories
-    ADD COLUMN IF NOT EXISTS repo_type TEXT NOT NULL DEFAULT 'project'
+    ADD COLUMN IF NOT EXISTS repo_type       TEXT NOT NULL DEFAULT 'project'
     CHECK (repo_type IN ('project', 'sync'));
+
+ALTER TABLE public.repositories
+    ADD COLUMN IF NOT EXISTS drive_folder_id TEXT,
+    ADD COLUMN IF NOT EXISTS mega_folder_id  TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_repositories_repo_type
     ON public.repositories(repo_type);
 
 
 -- ══════════════════════════════════════════════════════════════════════════════
--- 2. Commits Table & Metadata Columns
+-- 2. Commits Table & Hybrid Storage Metadata Columns
 -- ══════════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS public.commits (
-    id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    repo_id            UUID NOT NULL REFERENCES public.repositories(id) ON DELETE CASCADE,
-    commit_hash        TEXT NOT NULL,
-    message            TEXT NOT NULL DEFAULT '',
-    archive_size       BIGINT,
-    chunk_count        INTEGER,
-    storage_mode       TEXT,
-    file_index_summary JSONB,
-    parent_commit_hash TEXT,
-    created_at         TIMESTAMP WITH TIME ZONE DEFAULT now()
+    id                     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    repo_id                UUID NOT NULL REFERENCES public.repositories(id) ON DELETE CASCADE,
+    commit_hash            TEXT NOT NULL,
+    message                TEXT NOT NULL DEFAULT '',
+    archive_size           BIGINT,
+    chunk_count            INTEGER,
+    storage_mode           TEXT,
+    file_index_summary     JSONB,
+    parent_commit_hash     TEXT,
+    storage_provider       TEXT NOT NULL DEFAULT 'supabase',
+    drive_folder_id        TEXT,
+    drive_archive_file_id  TEXT,
+    drive_index_file_id    TEXT,
+    drive_manifest_file_id TEXT,
+    mega_folder_id         TEXT,
+    mega_archive_node_id   TEXT,
+    mega_index_node_id     TEXT,
+    mega_manifest_node_id  TEXT,
+    created_at             TIMESTAMP WITH TIME ZONE DEFAULT now()
 );
 
--- Archive size / chunking metadata (commit_size_metadata.sql)
+-- Archive size / chunking metadata
 ALTER TABLE public.commits
     ADD COLUMN IF NOT EXISTS archive_size BIGINT,
     ADD COLUMN IF NOT EXISTS chunk_count  INTEGER,
     ADD COLUMN IF NOT EXISTS storage_mode TEXT;
 
--- File Index summary metadata (file_index_metadata.sql)
+-- File Index summary metadata
 ALTER TABLE public.commits
     ADD COLUMN IF NOT EXISTS file_index_summary JSONB,
     ADD COLUMN IF NOT EXISTS parent_commit_hash TEXT;
 
+-- Hybrid Storage (Supabase + Google Drive + MEGA)
+ALTER TABLE public.commits
+    ADD COLUMN IF NOT EXISTS storage_provider       TEXT NOT NULL DEFAULT 'supabase',
+    ADD COLUMN IF NOT EXISTS drive_folder_id        TEXT,
+    ADD COLUMN IF NOT EXISTS drive_archive_file_id  TEXT,
+    ADD COLUMN IF NOT EXISTS drive_index_file_id    TEXT,
+    ADD COLUMN IF NOT EXISTS drive_manifest_file_id TEXT,
+    ADD COLUMN IF NOT EXISTS mega_folder_id         TEXT,
+    ADD COLUMN IF NOT EXISTS mega_archive_node_id   TEXT,
+    ADD COLUMN IF NOT EXISTS mega_index_node_id     TEXT,
+    ADD COLUMN IF NOT EXISTS mega_manifest_node_id  TEXT;
+
+ALTER TABLE public.commits
+    DROP CONSTRAINT IF EXISTS commits_storage_provider_check;
+
+ALTER TABLE public.commits
+    ADD CONSTRAINT commits_storage_provider_check
+    CHECK (storage_provider IN ('supabase', 'google_drive', 'mega'));
+
 CREATE INDEX IF NOT EXISTS idx_commits_repo_created
     ON public.commits(repo_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_commits_storage_provider
+    ON public.commits(storage_provider);
 
 
 -- ══════════════════════════════════════════════════════════════════════════════
 -- 3. Releases Table, Indexes, Functions & Triggers
 -- ══════════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS public.releases (
-    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    app_name      TEXT NOT NULL,
-    version       TEXT NOT NULL,
-    filename      TEXT NOT NULL,
-    size          BIGINT NOT NULL,
-    public_url    TEXT NOT NULL,
-    release_notes TEXT,
-    created_at    TIMESTAMP WITH TIME ZONE DEFAULT now()
+    id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    app_name         TEXT NOT NULL,
+    version          TEXT NOT NULL,
+    filename         TEXT NOT NULL,
+    size             BIGINT NOT NULL,
+    public_url       TEXT NOT NULL,
+    release_notes    TEXT,
+    storage_provider TEXT NOT NULL DEFAULT 'supabase',
+    drive_file_id    TEXT,
+    mega_node_id     TEXT,
+    created_at       TIMESTAMP WITH TIME ZONE DEFAULT now()
 );
 
-ALTER TABLE public.releases ADD COLUMN IF NOT EXISTS is_public BOOLEAN NOT NULL DEFAULT false;
-ALTER TABLE public.releases ADD COLUMN IF NOT EXISTS is_latest BOOLEAN NOT NULL DEFAULT false;
-ALTER TABLE public.releases ADD COLUMN IF NOT EXISTS repository_id UUID REFERENCES public.repositories(id) ON DELETE CASCADE;
+ALTER TABLE public.releases ADD COLUMN IF NOT EXISTS is_public        BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE public.releases ADD COLUMN IF NOT EXISTS is_latest        BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE public.releases ADD COLUMN IF NOT EXISTS repository_id    UUID REFERENCES public.repositories(id) ON DELETE CASCADE;
+ALTER TABLE public.releases ADD COLUMN IF NOT EXISTS storage_provider TEXT NOT NULL DEFAULT 'supabase';
+ALTER TABLE public.releases ADD COLUMN IF NOT EXISTS drive_file_id    TEXT;
+ALTER TABLE public.releases ADD COLUMN IF NOT EXISTS mega_node_id     TEXT;
+
+ALTER TABLE public.releases
+    DROP CONSTRAINT IF EXISTS releases_storage_provider_check;
+
+ALTER TABLE public.releases
+    ADD CONSTRAINT releases_storage_provider_check
+    CHECK (storage_provider IN ('supabase', 'google_drive', 'mega'));
 
 -- Drop legacy global unique index if present so multiple repos can each have a latest release
 DROP INDEX IF EXISTS public.releases_single_latest_idx;
@@ -102,6 +154,9 @@ CREATE INDEX IF NOT EXISTS releases_public_created_at_idx
 
 CREATE INDEX IF NOT EXISTS idx_releases_repository_id
     ON public.releases(repository_id);
+
+CREATE INDEX IF NOT EXISTS idx_releases_storage_provider
+    ON public.releases(storage_provider);
 
 -- Per-repo "set latest" RPC
 CREATE OR REPLACE FUNCTION public.set_latest_release_for_repo(
@@ -189,10 +244,16 @@ CREATE TABLE IF NOT EXISTS public.link_aliases (
     slug          TEXT NOT NULL,
     target_url    TEXT NOT NULL,
     description   TEXT,
+    drive_file_id TEXT,
+    mega_node_id  TEXT,
     created_at    TIMESTAMPTZ DEFAULT now(),
     updated_at    TIMESTAMPTZ DEFAULT now(),
     UNIQUE (repository_id, slug)
 );
+
+ALTER TABLE public.link_aliases
+    ADD COLUMN IF NOT EXISTS drive_file_id TEXT,
+    ADD COLUMN IF NOT EXISTS mega_node_id  TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_link_aliases_repo
     ON public.link_aliases(repository_id);
@@ -343,22 +404,21 @@ CREATE INDEX IF NOT EXISTS idx_release_views_created
 -- ══════════════════════════════════════════════════════════════════════════════
 -- 7B. Device Tokens & Admin Access Control (DB-Managed)
 -- ══════════════════════════════════════════════════════════════════════════════
--- Global admin route policy:
---   'allow_all'             -> /cloud-admin is accessible to all non-blocked browsers (default)
---   'device_token_required' -> /cloud-admin is 404 unless browser's device_tokens.admin_access = true
---   'locked'                -> /cloud-admin is 404 for all browsers
 CREATE TABLE IF NOT EXISTS public.app_access_settings (
     id                TEXT PRIMARY KEY DEFAULT 'default',
     admin_access_mode TEXT NOT NULL DEFAULT 'allow_all'
                       CHECK (admin_access_mode IN ('allow_all', 'device_token_required', 'locked')),
+    storage_routing   JSONB NOT NULL DEFAULT '{"sourceZip":"google_drive","chunkMainFresh":"google_drive","releases":"supabase","overrideMode":"per_type"}'::jsonb,
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.app_access_settings
+    ADD COLUMN IF NOT EXISTS storage_routing JSONB NOT NULL DEFAULT '{"sourceZip":"google_drive","chunkMainFresh":"google_drive","releases":"supabase","overrideMode":"per_type"}'::jsonb;
 
 INSERT INTO public.app_access_settings (id, admin_access_mode)
 VALUES ('default', 'allow_all')
 ON CONFLICT (id) DO NOTHING;
 
--- One row per unique browser device_token (registered once per browser; re-created if deleted from DB)
 CREATE TABLE IF NOT EXISTS public.device_tokens (
     id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     device_token TEXT NOT NULL UNIQUE,
@@ -373,7 +433,6 @@ CREATE TABLE IF NOT EXISTS public.device_tokens (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Ensure existing tables also adopt is_blocked = true as default for new devices
 ALTER TABLE public.device_tokens
     ALTER COLUMN is_blocked SET DEFAULT true;
 
@@ -383,7 +442,6 @@ CREATE INDEX IF NOT EXISTS idx_device_tokens_token
 CREATE INDEX IF NOT EXISTS idx_device_tokens_created
     ON public.device_tokens(created_at DESC);
 
--- Sequential numbering for unique token_name (e.g. "Chrome 158 · Windows PC #1", "#2", ...)
 CREATE SEQUENCE IF NOT EXISTS public.device_token_seq START WITH 1 INCREMENT BY 1;
 
 DO $$
@@ -392,15 +450,11 @@ DECLARE
 BEGIN
     SELECT COUNT(*) INTO v_count FROM public.device_tokens;
     IF v_count > 0 THEN
-        PERFORM setval('public.device_token_seq', GREATEST(v_count, currval_safe) , true)
+        PERFORM setval('public.device_token_seq', GREATEST(v_count, currval_safe), true)
         FROM (SELECT COALESCE((SELECT last_value FROM public.device_token_seq WHERE is_called), 0) AS currval_safe) s;
     END IF;
 END $$;
 
--- Idempotent registration & DB-existence check RPC:
---   - If device_token exists in DB → returns existing row (no duplicate, preserves admin_access & is_blocked)
---   - If device_token is missing from DB (first visit OR row deleted) → inserts with is_blocked = true, admin_access = false,
---     and assigns a unique sequential "#N" suffix to token_name.
 DROP FUNCTION IF EXISTS public.register_device_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT);
 
 CREATE OR REPLACE FUNCTION public.register_device_token(
@@ -435,7 +489,6 @@ BEGIN
         RETURN;
     END IF;
 
-    -- 1. Check if this device_token already exists in DB
     SELECT dt.device_token, dt.token_name, dt.admin_access, dt.is_blocked
       INTO v_existing
       FROM public.device_tokens dt
@@ -452,9 +505,7 @@ BEGIN
         RETURN;
     END IF;
 
-    -- 2. Not found in DB (brand-new browser OR row was deleted) → generate a fresh token + sequential name
     v_token := COALESCE(NULLIF(v_token, ''), gen_random_uuid()::TEXT);
-    -- Always mint a fresh UUID when the old token is not in DB so deleted rows get a clean new identity
     IF p_device_token IS NOT NULL AND length(trim(p_device_token)) > 0 THEN
         v_token := gen_random_uuid()::TEXT;
     END IF;
@@ -506,7 +557,6 @@ $$;
 REVOKE ALL ON FUNCTION public.register_device_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) FROM public;
 GRANT EXECUTE ON FUNCTION public.register_device_token(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
 
--- Admin access check RPC (used by /cloud-admin gate without exposing other devices' tokens)
 CREATE OR REPLACE FUNCTION public.check_admin_access(p_device_token TEXT DEFAULT NULL)
 RETURNS TABLE (
     allowed      BOOLEAN,
@@ -570,7 +620,6 @@ INSERT INTO storage.buckets (id, name, public)
 VALUES ('repo-storage', 'repo-storage', false)
 ON CONFLICT (id) DO NOTHING;
 
--- Remove bucket-level file_size_limit on repo-storage (repo_storage_limit.sql)
 UPDATE storage.buckets
 SET file_size_limit = NULL
 WHERE id = 'repo-storage';
@@ -775,7 +824,6 @@ ALTER TABLE public.repository_views ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.download_logs     ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.release_views     ENABLE ROW LEVEL SECURITY;
 
--- repository_views (anon + authenticated insert; authenticated select only)
 DROP POLICY IF EXISTS "Allow anonymous inserts to repository_views"         ON public.repository_views;
 DROP POLICY IF EXISTS "Allow anon read access to repository_views"          ON public.repository_views;
 DROP POLICY IF EXISTS "Allow authenticated read access to repository_views" ON public.repository_views;
@@ -793,7 +841,6 @@ CREATE POLICY "authenticated_select_repository_views"
     TO authenticated
     USING (true);
 
--- download_logs (anon + authenticated insert; authenticated select only)
 DROP POLICY IF EXISTS "Allow anonymous inserts to download_logs"         ON public.download_logs;
 DROP POLICY IF EXISTS "Allow anon read access to download_logs"          ON public.download_logs;
 DROP POLICY IF EXISTS "Allow authenticated read access to download_logs" ON public.download_logs;
@@ -811,7 +858,6 @@ CREATE POLICY "authenticated_select_download_logs"
     TO authenticated
     USING (true);
 
--- release_views (anon + authenticated insert; authenticated select only)
 DROP POLICY IF EXISTS "anon_insert_release_views"          ON public.release_views;
 DROP POLICY IF EXISTS "anon_select_release_views"          ON public.release_views;
 DROP POLICY IF EXISTS "authenticated_select_release_views" ON public.release_views;
@@ -828,7 +874,6 @@ CREATE POLICY "authenticated_select_release_views"
 
 -- ── 9.8 Storage Bucket Policies ───────────────────────────────────────────────
 
--- updates bucket
 DROP POLICY IF EXISTS "updates: public read"          ON storage.objects;
 DROP POLICY IF EXISTS "updates: authenticated write"  ON storage.objects;
 DROP POLICY IF EXISTS "updates: authenticated update" ON storage.objects;
@@ -853,7 +898,6 @@ CREATE POLICY "updates: authenticated delete"
     TO authenticated
     USING (bucket_id = 'updates');
 
--- repo-storage bucket
 DROP POLICY IF EXISTS "repo-storage: public read"          ON storage.objects;
 DROP POLICY IF EXISTS "repo-storage: authenticated write"  ON storage.objects;
 DROP POLICY IF EXISTS "repo-storage: authenticated update" ON storage.objects;
@@ -878,7 +922,6 @@ CREATE POLICY "repo-storage: authenticated delete"
     TO authenticated
     USING (bucket_id = 'repo-storage');
 
--- alias-jsons bucket
 DROP POLICY IF EXISTS "alias-jsons: public read"          ON storage.objects;
 DROP POLICY IF EXISTS "alias-jsons: write"                ON storage.objects;
 DROP POLICY IF EXISTS "alias-jsons: update"               ON storage.objects;

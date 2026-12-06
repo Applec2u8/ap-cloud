@@ -50,15 +50,43 @@ const AnalyticsTab: React.FC = () => {
   const [downloadDevices, setDownloadDevices] = useState<DeviceStat[]>([]);
   const [sourceDevices, setSourceDevices]     = useState<DeviceStat[]>([]);
   const [loading, setLoading] = useState(true);
+  const [rangeDays, setRangeDays] = useState<7 | 30 | 'all'>(30);
 
   const fetchAnalytics = useCallback(async () => {
     setLoading(true);
     try {
+      const sinceIso =
+        rangeDays === 'all'
+          ? null
+          : new Date(Date.now() - rangeDays * 24 * 60 * 60 * 1000).toISOString();
+
+      let viewsQuery = supabase
+        .from('repository_views')
+        .select('repository_id')
+        .order('created_at', { ascending: false })
+        .limit(5000);
+      let releaseViewsQuery = supabase
+        .from('release_views')
+        .select('repository_id, version, device_type, device_name, browser, os')
+        .order('created_at', { ascending: false })
+        .limit(5000);
+      let downloadsQuery = supabase
+        .from('download_logs')
+        .select('repository_id, download_type, version, device_type, device_name, browser, os')
+        .order('created_at', { ascending: false })
+        .limit(5000);
+
+      if (sinceIso) {
+        viewsQuery = viewsQuery.gte('created_at', sinceIso);
+        releaseViewsQuery = releaseViewsQuery.gte('created_at', sinceIso);
+        downloadsQuery = downloadsQuery.gte('created_at', sinceIso);
+      }
+
       const [reposRes, viewsRes, releaseViewsRes, downloadsRes] = await Promise.all([
         supabase.from('repositories').select('id, name'),
-        supabase.from('repository_views').select('repository_id'),
-        supabase.from('release_views').select('repository_id, version, device_type, device_name, browser, os'),
-        supabase.from('download_logs').select('repository_id, download_type, version, device_type, device_name, browser, os'),
+        viewsQuery,
+        releaseViewsQuery,
+        downloadsQuery,
       ]);
 
       const repos     = reposRes.data      ?? [];
@@ -116,7 +144,7 @@ const AnalyticsTab: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [rangeDays]);
 
   useEffect(() => { fetchAnalytics(); }, [fetchAnalytics]);
 
@@ -139,17 +167,44 @@ const AnalyticsTab: React.FC = () => {
     <div className="space-y-6 animate-fade-in">
 
       {/* ── Header ── */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-bold tracking-tight">Analytics Overview</h2>
-          <p className="text-xs text-muted-foreground mt-0.5">Real-time event data from all repositories</p>
+          <p className="text-xs text-muted-foreground mt-0.5">
+            {rangeDays === 'all'
+              ? 'All-time event data (up to 5,000 latest events per table)'
+              : `Last ${rangeDays} days event data (up to 5,000 latest events per table)`}
+          </p>
         </div>
-        <button
-          onClick={fetchAnalytics}
-          className="flex items-center gap-2 rounded-lg border border-border px-3 py-1.5 text-xs text-muted-foreground transition hover:bg-accent hover:text-foreground"
-        >
-          <RefreshCw className="h-3.5 w-3.5" /> Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          <div className="flex items-center rounded-lg border border-border bg-muted/40 p-0.5 text-xs">
+            {([
+              { label: '7D', value: 7 },
+              { label: '30D', value: 30 },
+              { label: 'All', value: 'all' },
+            ] as const).map((opt) => (
+              <button
+                key={String(opt.value)}
+                type="button"
+                onClick={() => setRangeDays(opt.value)}
+                className={`rounded-md px-2.5 py-1 font-medium transition ${
+                  rangeDays === opt.value
+                    ? 'bg-background text-foreground shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={fetchAnalytics}
+            className="flex items-center gap-2 rounded-lg border border-border px-3 py-1.5 text-xs text-muted-foreground transition hover:bg-accent hover:text-foreground"
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Refresh
+          </button>
+        </div>
       </div>
 
       {/* ── 4 Metric Cards ── */}

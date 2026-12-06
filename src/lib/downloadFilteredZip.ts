@@ -4,6 +4,14 @@ import type { VisibilityMap } from '../hooks/useFileVisibility';
 import { getEffectiveVisibility } from '../hooks/useFileVisibility';
 import { downloadRepoArchiveBytes } from './repoArchive';
 import { fetchCommitFileIndex } from './fileIndex';
+import {
+  downloadDriveCommitArchiveBytes,
+  downloadDriveFilteredZipBytes,
+} from './gdriveClient';
+import {
+  downloadMegaCommitArchiveBytes,
+  downloadMegaFilteredZipBytes,
+} from './megaClient';
 
 function unzipBytesAsync(uint8: Uint8Array): Promise<Record<string, Uint8Array>> {
   return new Promise((resolve, reject) => {
@@ -48,8 +56,17 @@ export async function downloadFilteredZip(
   const hasPrivate = Object.values(visibilityMap).some((v) => v === false);
   const downloadFilename = `${repoName}-${commitHash.slice(0, 7)}.zip`;
 
+  // Resolve commit storage_provider so Google Drive commits use Drive gateway cleanly
+  const { data: commitMeta } = await supabase
+    .from('commits')
+    .select('storage_provider')
+    .eq('repo_id', repoId)
+    .eq('commit_hash', commitHash)
+    .maybeSingle();
+  const rootProvider = commitMeta?.storage_provider ?? 'supabase';
+
   // Check if this commit uses delta inheritance (file-index.json with source_commit entries)
-  const fileIndex = await fetchCommitFileIndex(repoId, commitHash).catch(() => null);
+  const fileIndex = await fetchCommitFileIndex(repoId, commitHash, rootProvider).catch(() => null);
   const inheritedEntries =
     fileIndex?.files?.filter(
       (entry) =>
@@ -64,11 +81,40 @@ export async function downloadFilteredZip(
       new Set(inheritedEntries.map((entry) => entry.origin_commit_hash)),
     );
 
+    const { data: originRows } = await supabase
+      .from('commits')
+      .select('commit_hash, storage_provider')
+      .eq('repo_id', repoId)
+      .in('commit_hash', uniqueOrigins);
+    const providerMap = new Map<string, string>();
+    for (const r of originRows ?? []) {
+      providerMap.set(r.commit_hash, r.storage_provider ?? 'supabase');
+    }
+
+    const downloadForHash = async (hash: string, provider: string) => {
+      if (provider === 'mega') {
+        if (!isAdmin && hasPrivate) {
+          return downloadMegaFilteredZipBytes(repoId, hash);
+        }
+        return downloadMegaCommitArchiveBytes(repoId, hash);
+      }
+      if (provider === 'google_drive') {
+        if (!isAdmin && hasPrivate) {
+          return downloadDriveFilteredZipBytes(repoId, hash);
+        }
+        return downloadDriveCommitArchiveBytes(repoId, hash);
+      }
+      return downloadRepoArchiveBytes(repoId, hash);
+    };
+
     const [ownBytes, originArchives] = await Promise.all([
-      downloadRepoArchiveBytes(repoId, commitHash),
+      downloadForHash(commitHash, rootProvider),
       Promise.all(
         uniqueOrigins.map(async (originHash) => {
-          const bytes = await downloadRepoArchiveBytes(repoId, originHash);
+          const bytes = await downloadForHash(
+            originHash,
+            providerMap.get(originHash) ?? 'supabase',
+          );
           const entries = await unzipBytesAsync(bytes);
           return [originHash, entries] as const;
         }),
@@ -99,6 +145,24 @@ export async function downloadFilteredZip(
       rezip(assembled, { level: 0 }, (err, result) => (err ? reject(err) : resolve(result)));
     });
     triggerZipDownload(repacked, downloadFilename);
+    return;
+  }
+
+  if (rootProvider === 'mega') {
+    const megaBytes =
+      !isAdmin && hasPrivate
+        ? await downloadMegaFilteredZipBytes(repoId, commitHash)
+        : await downloadMegaCommitArchiveBytes(repoId, commitHash);
+    triggerZipDownload(megaBytes, downloadFilename);
+    return;
+  }
+
+  if (rootProvider === 'google_drive') {
+    const driveBytes =
+      !isAdmin && hasPrivate
+        ? await downloadDriveFilteredZipBytes(repoId, commitHash)
+        : await downloadDriveCommitArchiveBytes(repoId, commitHash);
+    triggerZipDownload(driveBytes, downloadFilename);
     return;
   }
 

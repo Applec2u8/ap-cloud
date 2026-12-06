@@ -13,6 +13,16 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.0';
 import { unzipSync, zipSync } from 'https://esm.sh/fflate@0.8.2';
+import {
+  downloadFileBytes,
+  downloadFileStream,
+  getFileMetadata,
+} from '../_shared/gdrive.ts';
+import {
+  downloadMegaBytes,
+  downloadMegaStream,
+  getMegaFileMetadata,
+} from '../_shared/mega.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -280,12 +290,26 @@ Deno.serve(async (req: Request) => {
 
     // ── Mode 1: Direct Download (existing default behavior) ───────────────────
     // 3. Resolve target commit (specific hash or latest)
-    let commitRow: { commit_hash: string; message: string; created_at: string } | null = null;
+    let commitRow: {
+      commit_hash: string;
+      message: string;
+      created_at: string;
+      storage_provider?: string | null;
+      drive_archive_file_id?: string | null;
+      drive_index_file_id?: string | null;
+      drive_manifest_file_id?: string | null;
+      mega_archive_node_id?: string | null;
+      mega_index_node_id?: string | null;
+      mega_manifest_node_id?: string | null;
+    } | null = null;
+
+    const commitSelectCols =
+      'commit_hash, message, created_at, storage_provider, drive_archive_file_id, drive_index_file_id, drive_manifest_file_id, mega_archive_node_id, mega_index_node_id, mega_manifest_node_id';
 
     if (commitParam && commitParam.toLowerCase() !== 'latest') {
       const { data: exactCommit } = await supabase
         .from('commits')
-        .select('commit_hash, message, created_at')
+        .select(commitSelectCols)
         .eq('repo_id', repoId)
         .eq('commit_hash', commitParam)
         .maybeSingle();
@@ -295,7 +319,7 @@ Deno.serve(async (req: Request) => {
       } else if (commitParam.length >= 4) {
         const { data: prefixCommit } = await supabase
           .from('commits')
-          .select('commit_hash, message, created_at')
+          .select(commitSelectCols)
           .eq('repo_id', repoId)
           .ilike('commit_hash', `${commitParam}%`)
           .order('created_at', { ascending: false })
@@ -306,7 +330,7 @@ Deno.serve(async (req: Request) => {
     } else {
       const { data: latestCommit } = await supabase
         .from('commits')
-        .select('commit_hash, message, created_at')
+        .select(commitSelectCols)
         .eq('repo_id', repoId)
         .order('created_at', { ascending: false })
         .limit(1)
@@ -354,17 +378,51 @@ Deno.serve(async (req: Request) => {
     }
     let parsedIdx: ParsedFileIndex | null = null;
     try {
-      const { data: idxBlob } = await supabase.storage
-        .from('repo-storage')
-        .download(`${repoId}/${commitRow.commit_hash}/file-index.json`);
-      if (idxBlob) {
-        parsedIdx = JSON.parse(await idxBlob.text()) as ParsedFileIndex;
+      if (commitRow.storage_provider === 'mega' && commitRow.mega_index_node_id) {
+        const idxBytes = await downloadMegaBytes(commitRow.mega_index_node_id);
+        parsedIdx = JSON.parse(new TextDecoder().decode(idxBytes)) as ParsedFileIndex;
+      } else if (commitRow.storage_provider === 'google_drive' && commitRow.drive_index_file_id) {
+        const idxBytes = await downloadFileBytes(commitRow.drive_index_file_id);
+        parsedIdx = JSON.parse(new TextDecoder().decode(idxBytes)) as ParsedFileIndex;
+      } else {
+        const { data: idxBlob } = await supabase.storage
+          .from('repo-storage')
+          .download(`${repoId}/${commitRow.commit_hash}/file-index.json`);
+        if (idxBlob) {
+          parsedIdx = JSON.parse(await idxBlob.text()) as ParsedFileIndex;
+        }
       }
     } catch {
       // Legacy commit without file-index.json — proceed seamlessly
     }
 
     const downloadArchiveEntries = async (targetHash: string): Promise<Record<string, Uint8Array>> => {
+      let targetProvider = commitRow?.storage_provider ?? 'supabase';
+      let targetDriveArchiveId = commitRow?.drive_archive_file_id ?? null;
+      let targetMegaArchiveId = commitRow?.mega_archive_node_id ?? null;
+
+      if (targetHash !== commitRow?.commit_hash) {
+        const { data: originCommit } = await supabase
+          .from('commits')
+          .select('storage_provider, drive_archive_file_id, mega_archive_node_id')
+          .eq('repo_id', repoId)
+          .eq('commit_hash', targetHash)
+          .maybeSingle();
+        targetProvider = originCommit?.storage_provider ?? 'supabase';
+        targetDriveArchiveId = originCommit?.drive_archive_file_id ?? null;
+        targetMegaArchiveId = originCommit?.mega_archive_node_id ?? null;
+      }
+
+      if (targetProvider === 'mega' && targetMegaArchiveId) {
+        const megaBytes = await downloadMegaBytes(targetMegaArchiveId);
+        return unzipSync(megaBytes);
+      }
+
+      if (targetProvider === 'google_drive' && targetDriveArchiveId) {
+        const driveBytes = await downloadFileBytes(targetDriveArchiveId);
+        return unzipSync(driveBytes);
+      }
+
       const targetZipPath = `${repoId}/${targetHash}/source.zip`;
       const { data: targetBlob, error: targetErr } = await supabase.storage
         .from('repo-storage')
@@ -603,6 +661,48 @@ Deno.serve(async (req: Request) => {
         }
       }
       outputBytes = zipSync(assembled, { level: 0 });
+    } else if (commitRow.storage_provider === 'mega' && commitRow.mega_archive_node_id) {
+      if (!hasPrivate) {
+        const [streamRes, meta] = await Promise.all([
+          downloadMegaStream(commitRow.mega_archive_node_id),
+          getMegaFileMetadata(commitRow.mega_archive_node_id).catch(() => null),
+        ]);
+        const totalSize = streamRes.contentLength ?? meta?.size ?? 0;
+        chunkedStream = { body: streamRes.stream, totalSize };
+      } else {
+        const rawBytes = await downloadMegaBytes(commitRow.mega_archive_node_id);
+        const unzipped = unzipSync(rawBytes);
+        const filtered: Record<string, Uint8Array> = {};
+        for (const [name, content] of Object.entries(unzipped)) {
+          const checkPath = name.endsWith('/') ? name.slice(0, -1) : name;
+          if (!checkPath) continue;
+          if (getEffectiveVisibility(checkPath, visibilityMap)) {
+            filtered[name] = content;
+          }
+        }
+        outputBytes = zipSync(filtered, { level: 0 });
+      }
+    } else if (commitRow.storage_provider === 'google_drive' && commitRow.drive_archive_file_id) {
+      if (!hasPrivate) {
+        const [streamRes, meta] = await Promise.all([
+          downloadFileStream(commitRow.drive_archive_file_id),
+          getFileMetadata(commitRow.drive_archive_file_id).catch(() => null),
+        ]);
+        const totalSize = streamRes.contentLength ?? Number(meta?.size ?? '0');
+        chunkedStream = { body: streamRes.stream, totalSize };
+      } else {
+        const rawBytes = await downloadFileBytes(commitRow.drive_archive_file_id);
+        const unzipped = unzipSync(rawBytes);
+        const filtered: Record<string, Uint8Array> = {};
+        for (const [name, content] of Object.entries(unzipped)) {
+          const checkPath = name.endsWith('/') ? name.slice(0, -1) : name;
+          if (!checkPath) continue;
+          if (getEffectiveVisibility(checkPath, visibilityMap)) {
+            filtered[name] = content;
+          }
+        }
+        outputBytes = zipSync(filtered, { level: 0 });
+      }
     } else {
       // 5. Classic path: Download source.zip from repo-storage (or fallback to chunked manifest.json for >50 MB commits)
       const storagePath = `${repoId}/${commitRow.commit_hash}/source.zip`;

@@ -15,6 +15,18 @@ import {
 } from '../lib/fileIndex';
 import type { VisibilityMap } from '../hooks/useFileVisibility';
 import { removeStoragePrefix, removeStoragePaths } from '../lib/storageCleanup';
+import { resolveUploadProvider } from '../lib/storageRouting';
+import {
+  deleteDriveFiles,
+  initDriveCommitUpload,
+  uploadBytesToDriveSession,
+  uploadDriveSmallFile,
+} from '../lib/gdriveClient';
+import {
+  deleteMegaNodes,
+  uploadCommitToMega,
+  uploadMegaSmallFile,
+} from '../lib/megaClient';
 
 const LS_KEY = 'ap_cloud_upload_task_v1';
 const IDB_NAME = 'ap_cloud_upload_db';
@@ -263,6 +275,14 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       let currentUploaded = startFromChunk;
       // Keep zipData alive throughout; individual chunk slices are created one at a time
       const zipData: Uint8Array = initialZipData;
+      let driveCommitFolderId: string | null = null;
+      let driveArchiveFileId: string | null = null;
+      let driveIndexFileId: string | null = null;
+      let usedGoogleDrive = false;
+      let megaCommitFolderId: string | null = null;
+      let megaArchiveNodeId: string | null = null;
+      let megaIndexNodeId: string | null = null;
+      let usedMega = false;
 
       try {
         const anonKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string;
@@ -270,8 +290,121 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const isDirectSingleUpload =
           totalBytes <= DIRECT_UPLOAD_THRESHOLD_BYTES && totalChunks === 1;
         let finalStorageMode: CommitStorageMode = isDirectSingleUpload ? 'direct' : 'merged';
+        const chosenProvider = resolveUploadProvider(
+          isDirectSingleUpload ? 'source_zip' : 'chunk_main_fresh',
+        );
 
-        if (isDirectSingleUpload) {
+        if (chosenProvider === 'mega') {
+          usedMega = true;
+          const sizeMb = (totalBytes / (1024 * 1024)).toFixed(2);
+          updateTask((prev) =>
+            prev
+              ? {
+                ...prev,
+                status: 'uploading',
+                statusText: `Uploading to MEGA (${sizeMb} MB)...`,
+                progress: 15,
+                updatedAt: Date.now(),
+              }
+              : prev,
+          );
+
+          const megaRes = await uploadCommitToMega({
+            repoId,
+            commitHash,
+            data: zipData,
+            filename: 'source.zip',
+            totalSize: totalBytes,
+            signal: abortController.signal,
+            onProgress: (pct, loaded) => {
+              const upMb = (loaded / (1024 * 1024)).toFixed(1);
+              updateTask((prev) =>
+                prev
+                  ? {
+                    ...prev,
+                    status: 'uploading',
+                    statusText: `Uploading to MEGA (${upMb} / ${sizeMb} MB)...`,
+                    progress: Math.min(90, 15 + Math.round(pct * 0.75)),
+                    updatedAt: Date.now(),
+                  }
+                  : prev,
+              );
+            },
+          });
+
+          megaCommitFolderId = megaRes.commit_folder_id;
+          megaArchiveNodeId = megaRes.file.nodeId;
+          finalStorageMode = isDirectSingleUpload ? 'direct' : 'merged';
+          currentUploaded = totalChunks;
+          updateTask((prev) =>
+            prev
+              ? {
+                ...prev,
+                uploadedChunks: totalChunks,
+                progress: 92,
+                updatedAt: Date.now(),
+              }
+              : prev,
+          );
+        } else if (chosenProvider === 'google_drive') {
+          usedGoogleDrive = true;
+          const sizeMb = (totalBytes / (1024 * 1024)).toFixed(2);
+          updateTask((prev) =>
+            prev
+              ? {
+                ...prev,
+                status: 'uploading',
+                statusText: `Initializing Google Drive upload (${sizeMb} MB)...`,
+                progress: 15,
+                updatedAt: Date.now(),
+              }
+              : prev,
+          );
+
+          const initRes = await initDriveCommitUpload({
+            repoId,
+            commitHash,
+            filename: 'source.zip',
+            totalSize: totalBytes,
+            mimeType: 'application/zip',
+          });
+          driveCommitFolderId = initRes.commit_folder_id;
+
+          const uploadedArchive = await uploadBytesToDriveSession({
+            sessionUrl: initRes.session_url,
+            data: zipData,
+            mimeType: 'application/zip',
+            signal: abortController.signal,
+            onProgress: (pct, uploadedBytes) => {
+              const upMb = (uploadedBytes / (1024 * 1024)).toFixed(1);
+              updateTask((prev) =>
+                prev
+                  ? {
+                    ...prev,
+                    status: 'uploading',
+                    statusText: `Uploading to Google Drive (${upMb} / ${sizeMb} MB)...`,
+                    progress: Math.min(90, 15 + Math.round(pct * 0.75)),
+                    updatedAt: Date.now(),
+                  }
+                  : prev,
+              );
+            },
+          });
+
+          driveArchiveFileId = uploadedArchive.id;
+          finalStorageMode = isDirectSingleUpload ? 'direct' : 'merged';
+          currentUploaded = totalChunks;
+          updateTask((prev) =>
+            prev
+              ? {
+                ...prev,
+                uploadedChunks: totalChunks,
+                progress: 92,
+                updatedAt: Date.now(),
+              }
+              : prev,
+          );
+        } else if (isDirectSingleUpload) {
           // 1A. Direct single-request upload (<= 40 MB)
           if (abortController.signal.aborted) {
             throw new DOMException('Upload cancelled by user', 'AbortError');
@@ -614,7 +747,24 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             visibilityMap: indexMeta.visibilityMap ?? {},
             forceFullUpload: indexMeta.forceFullUpload ?? false,
           });
-          await saveCommitFileIndex(repoId, commitHash, builtIndex);
+          if (usedMega && megaCommitFolderId) {
+            const uploadedIdx = await uploadMegaSmallFile({
+              parentId: megaCommitFolderId,
+              name: 'file-index.json',
+              content: JSON.stringify(builtIndex),
+            });
+            megaIndexNodeId = uploadedIdx.nodeId;
+          } else if (usedGoogleDrive && driveCommitFolderId) {
+            const uploadedIdx = await uploadDriveSmallFile({
+              parentId: driveCommitFolderId,
+              name: 'file-index.json',
+              content: JSON.stringify(builtIndex),
+              mimeType: 'application/json',
+            });
+            driveIndexFileId = uploadedIdx.id;
+          } else {
+            await saveCommitFileIndex(repoId, commitHash, builtIndex);
+          }
           fileIndexSummary = builtIndex.summary as unknown as Record<string, unknown>;
           parentCommitHash = builtIndex.parent_commit_hash ?? null;
         }
@@ -628,6 +778,21 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           storage_mode: finalStorageMode,
           ...(fileIndexSummary ? { file_index_summary: fileIndexSummary } : {}),
           ...(parentCommitHash ? { parent_commit_hash: parentCommitHash } : {}),
+          ...(usedMega
+            ? {
+              storage_provider: 'mega',
+              mega_folder_id: megaCommitFolderId,
+              mega_archive_node_id: megaArchiveNodeId,
+              mega_index_node_id: megaIndexNodeId,
+            }
+            : usedGoogleDrive
+              ? {
+                storage_provider: 'google_drive',
+                drive_folder_id: driveCommitFolderId,
+                drive_archive_file_id: driveArchiveFileId,
+                drive_index_file_id: driveIndexFileId,
+              }
+              : { storage_provider: 'supabase' }),
         });
 
         if (commitErr) {
@@ -705,6 +870,12 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               }
               : prev,
           );
+          if (megaCommitFolderId) {
+            await deleteMegaNodes([megaCommitFolderId]).catch(() => undefined);
+          }
+          if (driveCommitFolderId) {
+            await deleteDriveFiles([driveCommitFolderId]).catch(() => undefined);
+          }
           await cleanupOrphanedArtifacts(
             initialTask.repoId,
             initialTask.commitHash,
@@ -723,6 +894,12 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           );
         } else {
           const msg = err instanceof Error ? err.message : 'An error occurred during upload.';
+          if (megaCommitFolderId) {
+            await deleteMegaNodes([megaCommitFolderId]).catch(() => undefined);
+          }
+          if (driveCommitFolderId) {
+            await deleteDriveFiles([driveCommitFolderId]).catch(() => undefined);
+          }
           await cleanupOrphanedArtifacts(
             initialTask.repoId,
             initialTask.commitHash,

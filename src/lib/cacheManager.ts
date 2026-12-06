@@ -1,5 +1,6 @@
-const REPO_CACHE_DB = 'ap_cloud_repo_cache';
+const REPO_CACHE_DB = 'ap_cloud_archive_cache_v1';
 const REPO_CACHE_STORE = 'archives';
+const REPO_META_STORE = 'archive_meta';
 const UPLOAD_CACHE_DB = 'ap_cloud_upload_db';
 const UPLOAD_CACHE_STORE = 'zips';
 
@@ -44,8 +45,15 @@ function measureIdbStore(dbName: string, storeName: string): Promise<{ count: nu
                 bytes += val.size;
               } else if (val instanceof Uint8Array || val instanceof ArrayBuffer) {
                 bytes += val.byteLength;
-              } else if (val && typeof val === 'object' && 'blob' in val && (val as { blob?: unknown }).blob instanceof Blob) {
-                bytes += ((val as { blob: Blob }).blob).size;
+              } else if (val && typeof val === 'object') {
+                const record = val as { blob?: unknown; bytes?: unknown };
+                if (record.blob instanceof Blob) {
+                  bytes += record.blob.size;
+                } else if (record.bytes instanceof Blob) {
+                  bytes += record.bytes.size;
+                } else if (record.bytes instanceof Uint8Array || record.bytes instanceof ArrayBuffer) {
+                  bytes += record.bytes.byteLength;
+                }
               }
             }
             db.close();
@@ -147,6 +155,7 @@ export async function inspectBrowserCache(): Promise<BrowserCacheStats> {
 export async function clearBrowserCache(): Promise<void> {
   await Promise.all([
     clearIdbStore(REPO_CACHE_DB, REPO_CACHE_STORE),
+    clearIdbStore(REPO_CACHE_DB, REPO_META_STORE),
     clearIdbStore(UPLOAD_CACHE_DB, UPLOAD_CACHE_STORE),
   ]);
 

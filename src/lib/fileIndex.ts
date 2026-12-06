@@ -2,6 +2,8 @@ import { supabase } from '../supabaseClient';
 import type { Commit, RepoFile } from '../context/RepoContext';
 import type { VisibilityMap } from '../hooks/useFileVisibility';
 import { getEffectiveVisibility } from '../hooks/useFileVisibility';
+import { fetchDriveCommitIndexRaw } from './gdriveClient';
+import { fetchMegaCommitIndexRaw } from './megaClient';
 
 export type FileChangeStatus = 'added' | 'modified' | 'unchanged';
 export type FileStorageSource = 'storage' | 'chunk' | 'source_commit';
@@ -108,25 +110,106 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return `len-${bytes.byteLength}`;
 }
 
+const MAX_FILE_INDEX_CACHE = 40;
+const fileIndexCache = new Map<string, CommitFileIndex>();
+const inFlightIndexRequests = new Map<string, Promise<CommitFileIndex | null>>();
+
+export function invalidateCommitFileIndexCache(repoId?: string, commitHash?: string): void {
+  if (!repoId) {
+    fileIndexCache.clear();
+    return;
+  }
+  if (commitHash) {
+    fileIndexCache.delete(`${repoId}/${commitHash}`);
+    return;
+  }
+  const prefix = `${repoId}/`;
+  for (const key of fileIndexCache.keys()) {
+    if (key.startsWith(prefix)) fileIndexCache.delete(key);
+  }
+}
+
 /**
- * Downloads `<repoId>/<commitHash>/file-index.json` from repo-storage.
+ * Downloads `<repoId>/<commitHash>/file-index.json` from repo-storage or Google Drive.
+ * Uses bounded in-memory session cache + in-flight deduplication.
  * Returns null gracefully for legacy commits without a persisted File Index.
  */
 export async function fetchCommitFileIndex(
   repoId: string,
   commitHash: string,
+  storageProvider?: string | null,
 ): Promise<CommitFileIndex | null> {
   if (!repoId || !commitHash) return null;
-  try {
-    const indexPath = `${repoId}/${commitHash}/file-index.json`;
-    const { data, error } = await supabase.storage.from('repo-storage').download(indexPath);
-    if (error || !data) return null;
-    const parsed = JSON.parse(await data.text()) as CommitFileIndex;
-    if (!parsed || !Array.isArray(parsed.files)) return null;
-    return parsed;
-  } catch {
-    return null;
+  const cacheKey = `${repoId}/${commitHash}`;
+  const cached = fileIndexCache.get(cacheKey);
+  if (cached) {
+    // Refresh LRU order
+    fileIndexCache.delete(cacheKey);
+    fileIndexCache.set(cacheKey, cached);
+    return cached;
   }
+
+  const inflight = inFlightIndexRequests.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<CommitFileIndex | null> => {
+    try {
+      let parsed: CommitFileIndex | null = null;
+
+      if (storageProvider === 'mega') {
+        const raw = await fetchMegaCommitIndexRaw(repoId, commitHash);
+        if (raw && typeof raw === 'object' && Array.isArray((raw as CommitFileIndex).files)) {
+          parsed = raw as CommitFileIndex;
+        }
+      } else if (storageProvider === 'google_drive') {
+        const raw = await fetchDriveCommitIndexRaw(repoId, commitHash);
+        if (raw && typeof raw === 'object' && Array.isArray((raw as CommitFileIndex).files)) {
+          parsed = raw as CommitFileIndex;
+        }
+      } else {
+        const indexPath = `${repoId}/${commitHash}/file-index.json`;
+        const { data, error } = await supabase.storage.from('repo-storage').download(indexPath);
+        if (!error && data) {
+          parsed = JSON.parse(await data.text()) as CommitFileIndex;
+        } else if (!storageProvider) {
+          // If caller didn't know provider, check if commit is stored on MEGA or Google Drive
+          const { data: commitRow } = await supabase
+            .from('commits')
+            .select('storage_provider')
+            .eq('repo_id', repoId)
+            .eq('commit_hash', commitHash)
+            .maybeSingle();
+          if (commitRow?.storage_provider === 'mega') {
+            const raw = await fetchMegaCommitIndexRaw(repoId, commitHash);
+            if (raw && typeof raw === 'object' && Array.isArray((raw as CommitFileIndex).files)) {
+              parsed = raw as CommitFileIndex;
+            }
+          } else if (commitRow?.storage_provider === 'google_drive') {
+            const raw = await fetchDriveCommitIndexRaw(repoId, commitHash);
+            if (raw && typeof raw === 'object' && Array.isArray((raw as CommitFileIndex).files)) {
+              parsed = raw as CommitFileIndex;
+            }
+          }
+        }
+      }
+
+      if (!parsed || !Array.isArray(parsed.files)) return null;
+
+      if (fileIndexCache.size >= MAX_FILE_INDEX_CACHE) {
+        const oldestKey = fileIndexCache.keys().next().value;
+        if (oldestKey) fileIndexCache.delete(oldestKey);
+      }
+      fileIndexCache.set(cacheKey, parsed);
+      return parsed;
+    } catch {
+      return null;
+    } finally {
+      inFlightIndexRequests.delete(cacheKey);
+    }
+  })();
+
+  inFlightIndexRequests.set(cacheKey, task);
+  return task;
 }
 
 /**

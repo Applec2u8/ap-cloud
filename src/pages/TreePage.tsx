@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useRepo } from '../context/RepoContext';
 import FileExplorer from '../components/FileExplorer';
@@ -32,10 +32,12 @@ const TreePage: React.FC = () => {
   const currentPath = splat ?? ''; // e.g. "src/components"
 
   const navigate = useNavigate();
+  const [loadingReadme, setLoadingReadme] = useState(false);
+
   const {
     repoInfo, commits, activeCommit, files,
     loadingRepo, loadingFiles, repoError, filesError,
-    loadRepo, loadCommits, loadFiles,
+    loadRepo, loadCommits, loadFiles, ensureFileContent,
   } = useRepo();
 
   // Load repo + commits + files if not already loaded
@@ -48,7 +50,7 @@ const TreePage: React.FC = () => {
       if (!repo) return;
 
       let commitList = commits;
-      if (commitList.length === 0 || commitList[0] && !files.length) {
+      if (commitList.length === 0) {
         commitList = await loadCommits(repo.id);
       }
 
@@ -216,6 +218,33 @@ const TreePage: React.FC = () => {
               </div>
 
               {/* README rendering */}
+              {readme && !readmeContent && repoInfo && activeCommit && (
+                <div className="rounded-xl border border-border/60 bg-card overflow-hidden shadow-sm mb-8">
+                  <div className="bg-muted/40 px-4 py-3 flex items-center justify-between gap-2 font-semibold text-sm">
+                    <span>📝 README.md</span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={loadingReadme}
+                      onClick={() => {
+                        setLoadingReadme(true);
+                        void ensureFileContent(repoInfo.id, activeCommit, readme.path)
+                          .finally(() => setLoadingReadme(false));
+                      }}
+                    >
+                      {loadingReadme ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 mr-2 animate-spin" />
+                          Loading README...
+                        </>
+                      ) : (
+                        'Load README.md'
+                      )}
+                    </Button>
+                  </div>
+                </div>
+              )}
+
               {readmeContent && (
                 <div className="rounded-xl border border-border/60 bg-card overflow-hidden shadow-sm mb-8">
                   <div className="bg-muted/40 px-4 py-3 border-b border-border/60 flex items-center gap-2 font-semibold text-sm">

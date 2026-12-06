@@ -2,12 +2,23 @@ import React, { createContext, useContext, useState, useCallback, useRef } from 
 import { supabase } from '../supabaseClient';
 import { downloadRepoArchiveBytes } from '../lib/repoArchive';
 import { unzipBytesInWorker } from '../lib/archiveWorkerClient';
-import { fetchCommitFileIndex } from '../lib/fileIndex';
+import { fetchCommitFileIndex, type FileStorageSource } from '../lib/fileIndex';
+import {
+  downloadDriveCommitArchiveBytes,
+  downloadDriveSingleFileBytes,
+} from '../lib/gdriveClient';
+import {
+  downloadMegaCommitArchiveBytes,
+  downloadMegaSingleFileBytes,
+} from '../lib/megaClient';
 
 export interface RepoFile {
   path: string;
   size?: number;
   content?: Uint8Array;
+  isLoaded?: boolean;
+  originCommitHash?: string;
+  storageSource?: FileStorageSource;
 }
 
 export interface Commit {
@@ -18,6 +29,22 @@ export interface Commit {
   archive_size?: number | null;
   chunk_count?: number | null;
   storage_mode?: string | null;
+  file_index_summary?: {
+    total_files?: number;
+    total_folders?: number;
+    total_size_bytes?: number;
+    upload_bytes?: number;
+    saved_bytes?: number;
+  } | null;
+  storage_provider?: 'supabase' | 'google_drive' | 'mega' | null;
+  drive_folder_id?: string | null;
+  drive_archive_file_id?: string | null;
+  drive_index_file_id?: string | null;
+  drive_manifest_file_id?: string | null;
+  mega_folder_id?: string | null;
+  mega_archive_node_id?: string | null;
+  mega_index_node_id?: string | null;
+  mega_manifest_node_id?: string | null;
 }
 
 export interface RepoInfo {
@@ -26,6 +53,8 @@ export interface RepoInfo {
   description: string | null;
   visibility: 'public' | 'private';
   default_branch: string;
+  drive_folder_id?: string | null;
+  mega_folder_id?: string | null;
   created_at: string;
 }
 
@@ -41,6 +70,7 @@ interface RepoContextValue {
   loadRepo: (repoName: string) => Promise<RepoInfo | null>;
   loadCommits: (repoId: string) => Promise<Commit[]>;
   loadFiles: (repoId: string, commit: Commit) => Promise<void>;
+  ensureFileContent: (repoId: string, commit: Commit, filePath: string) => Promise<RepoFile | null>;
   selectCommit: (commit: Commit) => void;
   clearActiveCommit: () => void;
   setRepoInfo: React.Dispatch<React.SetStateAction<RepoInfo | null>>;
@@ -177,6 +207,7 @@ async function downloadOwnArchiveFiles(
   repoId: string,
   commitHash: string,
   storageMode?: string | null,
+  storageProvider?: string | null,
 ): Promise<RepoFile[]> {
   const cacheKey = `${repoId}/${commitHash}`;
 
@@ -192,24 +223,31 @@ async function downloadOwnArchiveFiles(
     }
   }
 
-  const zipPath = `${repoId}/${commitHash}/source.zip`;
   let uint8: Uint8Array | null = null;
 
-  // 2. Classic fast path: direct Storage download for source.zip (old commits & <= 50 MB)
-  if (storageMode !== 'chunked') {
-    try {
-      const { data, error } = await supabase.storage.from('repo-storage').download(zipPath);
-      if (!error && data) {
-        uint8 = new Uint8Array(await data.arrayBuffer());
-      }
-    } catch {
-      // ignore — fall through to chunked path
-    }
-  }
+  if (storageProvider === 'mega') {
+    uint8 = await downloadMegaCommitArchiveBytes(repoId, commitHash);
+  } else if (storageProvider === 'google_drive') {
+    uint8 = await downloadDriveCommitArchiveBytes(repoId, commitHash);
+  } else {
+    const zipPath = `${repoId}/${commitHash}/source.zip`;
 
-  // 3. Fallback for chunked archives (>50 MB, stored as chunks/part-* + manifest.json)
-  if (!uint8) {
-    uint8 = await downloadRepoArchiveBytes(repoId, commitHash);
+    // 2. Classic fast path: direct Storage download for source.zip (old commits & <= 50 MB)
+    if (storageMode !== 'chunked') {
+      try {
+        const { data, error } = await supabase.storage.from('repo-storage').download(zipPath);
+        if (!error && data) {
+          uint8 = new Uint8Array(await data.arrayBuffer());
+        }
+      } catch {
+        // ignore — fall through to chunked path
+      }
+    }
+
+    // 3. Fallback for chunked archives (>50 MB, stored as chunks/part-* + manifest.json)
+    if (!uint8) {
+      uint8 = await downloadRepoArchiveBytes(repoId, commitHash, { storageMode });
+    }
   }
 
   // Snapshot Blob before unzipBytes transfers uint8.buffer, then defer IDB write until after UI paints
@@ -234,10 +272,11 @@ async function downloadAndUnzip(
   repoId: string,
   commitHash: string,
   storageMode?: string | null,
+  storageProvider?: string | null,
 ): Promise<RepoFile[]> {
   const [ownFiles, fileIndex] = await Promise.all([
-    downloadOwnArchiveFiles(repoId, commitHash, storageMode),
-    fetchCommitFileIndex(repoId, commitHash).catch(() => null),
+    downloadOwnArchiveFiles(repoId, commitHash, storageMode, storageProvider),
+    fetchCommitFileIndex(repoId, commitHash, storageProvider).catch(() => null),
   ]);
 
   if (!fileIndex || !Array.isArray(fileIndex.files) || fileIndex.files.length === 0) {
@@ -312,6 +351,8 @@ async function downloadAndUnzip(
   return assembled;
 }
 
+const MAX_MEMORY_FILE_CACHE = 12;
+
 export const RepoProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [repoInfo, setRepoInfo] = useState<RepoInfo | null>(null);
   const [commits, setCommits] = useState<Commit[]>([]);
@@ -322,10 +363,26 @@ export const RepoProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [repoError, setRepoError] = useState<string | null>(null);
   const [filesError, setFilesError] = useState<string | null>(null);
 
-  // In-memory cache: full file content (avoid re-unzipping in the same session)
+  // Bounded in-memory cache (avoids unbounded RAM growth across commits/repos)
   const fileCache = useRef<Map<string, RepoFile[]>>(new Map());
-  // Deduplicate concurrent loads for the same commit (e.g. StrictMode double-mount or overlapping events)
+  // Deduplicate concurrent loads for the same commit
   const inFlightLoads = useRef<Map<string, Promise<RepoFile[]>>>(new Map());
+  // Deduplicate concurrent origin archive downloads for lazy-loaded files
+  const inFlightOriginLoads = useRef<Map<string, Promise<RepoFile[]>>>(new Map());
+  const commitsRef = useRef<Commit[]>([]);
+  commitsRef.current = commits;
+  const activeCommitRef = useRef<Commit | null>(null);
+  activeCommitRef.current = activeCommit;
+
+  const setBoundedFileCache = useCallback((key: string, value: RepoFile[]) => {
+    if (fileCache.current.has(key)) {
+      fileCache.current.delete(key);
+    } else if (fileCache.current.size >= MAX_MEMORY_FILE_CACHE) {
+      const oldestKey = fileCache.current.keys().next().value;
+      if (oldestKey) fileCache.current.delete(oldestKey);
+    }
+    fileCache.current.set(key, value);
+  }, []);
 
   const loadRepo = useCallback(async (repoName: string): Promise<RepoInfo | null> => {
     setLoadingRepo(true);
@@ -356,25 +413,57 @@ export const RepoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const cacheKey = `${repoId}/${commit.commit_hash}`;
 
     // 1. In-memory cache hit (fastest — same session, same tab, no reload)
-    if (fileCache.current.has(cacheKey)) {
-      setFiles(fileCache.current.get(cacheKey)!);
+    const cached = fileCache.current.get(cacheKey);
+    if (cached) {
+      setBoundedFileCache(cacheKey, cached);
+      setFiles(cached);
       setActiveCommit(commit);
       setFilesError(null);
       return;
     }
 
-    // 2. IndexedDB or Storage download + unzip (deduplicated if already in-flight)
+    // 2. Try lightweight file-index.json first (0 archive bytes on Repo/Tree listing),
+    //    falling back to full downloadAndUnzip ONLY for legacy commits without file-index.json.
     setLoadingFiles(true);
     setFilesError(null);
     setFiles([]);
     try {
       let pending = inFlightLoads.current.get(cacheKey);
       if (!pending) {
-        pending = downloadAndUnzip(repoId, commit.commit_hash, commit.storage_mode);
+        pending = (async () => {
+          const fileIndex = await fetchCommitFileIndex(
+            repoId,
+            commit.commit_hash,
+            commit.storage_provider,
+          ).catch(() => null);
+          if (fileIndex && Array.isArray(fileIndex.files) && fileIndex.files.length > 0) {
+            const seen = new Set<string>();
+            const lazyFiles: RepoFile[] = [];
+            for (const entry of fileIndex.files) {
+              if (!entry?.path || seen.has(entry.path)) continue;
+              seen.add(entry.path);
+              lazyFiles.push({
+                path: entry.path,
+                size: typeof entry.size_bytes === 'number' ? entry.size_bytes : undefined,
+                isLoaded: false,
+                originCommitHash: entry.origin_commit_hash || commit.commit_hash,
+                storageSource: entry.storage_source,
+              });
+            }
+            return lazyFiles;
+          }
+          // Legacy commit without file-index.json: preserve full download fallback
+          return downloadAndUnzip(
+            repoId,
+            commit.commit_hash,
+            commit.storage_mode,
+            commit.storage_provider,
+          );
+        })();
         inFlightLoads.current.set(cacheKey, pending);
       }
       const repoFiles = await pending;
-      fileCache.current.set(cacheKey, repoFiles);
+      setBoundedFileCache(cacheKey, repoFiles);
       setFiles(repoFiles);
       setActiveCommit(commit);
     } catch (err: unknown) {
@@ -389,7 +478,105 @@ export const RepoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       inFlightLoads.current.delete(cacheKey);
       setLoadingFiles(false);
     }
-  }, []);
+  }, [setBoundedFileCache]);
+
+  const ensureFileContent = useCallback(async (
+    repoId: string,
+    commit: Commit,
+    filePath: string,
+  ): Promise<RepoFile | null> => {
+    if (!repoId || !commit?.commit_hash || !filePath) return null;
+    const cacheKey = `${repoId}/${commit.commit_hash}`;
+    const currentList = fileCache.current.get(cacheKey) ?? [];
+    const existing = currentList.find((f) => f.path === filePath);
+    if (existing?.content !== undefined) {
+      return existing;
+    }
+
+    let targetOriginHash = existing?.originCommitHash || commit.commit_hash;
+    if (!existing) {
+      const fileIndex = await fetchCommitFileIndex(repoId, commit.commit_hash).catch(() => null);
+      const entry = fileIndex?.files?.find((e) => e.path === filePath);
+      if (entry?.storage_source === 'source_commit' && entry.origin_commit_hash) {
+        targetOriginHash = entry.origin_commit_hash;
+      }
+    }
+
+    const originCommitMeta =
+      targetOriginHash === commit.commit_hash
+        ? commit
+        : commitsRef.current.find((c) => c.commit_hash === targetOriginHash);
+    const originKey = `${repoId}/${targetOriginHash}`;
+    const targetStorageMode = originCommitMeta?.storage_mode;
+    const targetStorageProvider = originCommitMeta?.storage_provider;
+
+    let originPending = inFlightOriginLoads.current.get(originKey);
+    if (!originPending) {
+      originPending = downloadOwnArchiveFiles(
+        repoId,
+        targetOriginHash,
+        targetStorageMode,
+        targetStorageProvider,
+      ).catch(async (err) => {
+        // Fallback for non-admin users when raw archive stream is blocked due to private files
+        if (targetStorageProvider === 'mega') {
+          const singleBytes = await downloadMegaSingleFileBytes(
+            repoId,
+            targetOriginHash,
+            filePath,
+          );
+          return [{ path: filePath, size: singleBytes.byteLength, content: singleBytes }];
+        }
+        if (targetStorageProvider === 'google_drive') {
+          const singleBytes = await downloadDriveSingleFileBytes(
+            repoId,
+            targetOriginHash,
+            filePath,
+          );
+          return [{ path: filePath, size: singleBytes.byteLength, content: singleBytes }];
+        }
+        throw err;
+      });
+      inFlightOriginLoads.current.set(originKey, originPending);
+    }
+
+    let originFiles: RepoFile[];
+    try {
+      originFiles = await originPending;
+    } finally {
+      inFlightOriginLoads.current.delete(originKey);
+    }
+
+    const originMap = new Map<string, RepoFile>();
+    for (const f of originFiles) {
+      originMap.set(f.path, f);
+    }
+
+    const latestList = fileCache.current.get(cacheKey);
+    if (latestList && latestList.length > 0) {
+      const updated = latestList.map((item) => {
+        const belongsToOrigin =
+          item.originCommitHash === targetOriginHash ||
+          (!item.originCommitHash && targetOriginHash === commit.commit_hash);
+        if (!belongsToOrigin || item.content !== undefined) return item;
+        const matched = originMap.get(item.path);
+        if (!matched) return item;
+        return {
+          ...item,
+          size: matched.size ?? item.size,
+          content: matched.content,
+          isLoaded: true,
+        };
+      });
+      setBoundedFileCache(cacheKey, updated);
+      if (activeCommitRef.current?.commit_hash === commit.commit_hash) {
+        setFiles(updated);
+      }
+      return updated.find((f) => f.path === filePath) ?? originMap.get(filePath) ?? null;
+    }
+
+    return originMap.get(filePath) ?? null;
+  }, [setBoundedFileCache]);
 
   const selectCommit = useCallback((commit: Commit) => {
     setActiveCommit(commit);
@@ -404,7 +591,7 @@ export const RepoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     <RepoContext.Provider value={{
       repoInfo, commits, activeCommit, files,
       loadingRepo, loadingFiles, repoError, filesError,
-      loadRepo, loadCommits, loadFiles, selectCommit, clearActiveCommit, setRepoInfo, setCommits,
+      loadRepo, loadCommits, loadFiles, ensureFileContent, selectCommit, clearActiveCommit, setRepoInfo, setCommits,
     }}>
       {children}
     </RepoContext.Provider>

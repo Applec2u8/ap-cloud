@@ -45,12 +45,14 @@ const BlobPage: React.FC = () => {
 
   const navigate = useNavigate();
   const [copied, setCopied] = useState(false);
+  const [loadingBlob, setLoadingBlob] = useState(false);
+  const [blobError, setBlobError] = useState<string | null>(null);
 
   const { isAdmin } = useAdmin();
   const {
     repoInfo, commits, activeCommit, files,
     loadingRepo, loadingFiles, repoError, filesError,
-    loadRepo, loadCommits, loadFiles,
+    loadRepo, loadCommits, loadFiles, ensureFileContent,
   } = useRepo();
   const { visibilityMap } = useFileVisibility(repoInfo?.id);
 
@@ -74,6 +76,30 @@ const BlobPage: React.FC = () => {
   }, [resolvedRepo]);
 
   const file = useMemo(() => files.find(f => f.path === filePath), [files, filePath]);
+  const isPrivateFile = !getEffectiveVisibility(filePath, visibilityMap);
+
+  useEffect(() => {
+    const targetCommit = activeCommit ?? commits[0];
+    if (!repoInfo || !targetCommit || !file || file.content !== undefined) return;
+    if (!isAdmin && isPrivateFile) return;
+
+    let cancelled = false;
+    setLoadingBlob(true);
+    setBlobError(null);
+    void ensureFileContent(repoInfo.id, targetCommit, filePath)
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setBlobError(err instanceof Error ? err.message : 'Failed to load file content');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingBlob(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [repoInfo, activeCommit, commits, file, filePath, isAdmin, isPrivateFile, ensureFileContent]);
 
   const content = useMemo(() => {
     if (!file?.content || isImage(filePath)) return null;
@@ -83,8 +109,14 @@ const BlobPage: React.FC = () => {
 
   const imageUrl = useMemo(() => {
     if (!file?.content || !isImage(filePath)) return null;
-    return URL.createObjectURL(new Blob([file.content.buffer as ArrayBuffer]));
+    return URL.createObjectURL(new Blob([file.content as unknown as BlobPart]));
   }, [file, filePath]);
+
+  useEffect(() => {
+    return () => {
+      if (imageUrl) URL.revokeObjectURL(imageUrl);
+    };
+  }, [imageUrl]);
 
   const filename = filePath.split('/').pop() ?? filePath;
   const lang = getLanguage(filename);
@@ -113,7 +145,6 @@ const BlobPage: React.FC = () => {
   };
 
   // ── Security guard: block private file access for non-admins ──────────
-  const isPrivateFile = !getEffectiveVisibility(filePath, visibilityMap);
   if (!isAdmin && isPrivateFile && filePath) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-background text-foreground p-8">
@@ -207,21 +238,21 @@ const BlobPage: React.FC = () => {
             <ArrowLeft className="h-3.5 w-3.5" /> Back
           </button>
 
-          {(loadingRepo || loadingFiles) && (
+          {(loadingRepo || loadingFiles || loadingBlob) && (
             <div className="flex items-center justify-center py-20 gap-3 text-muted-foreground">
               <Loader2 className="h-6 w-6 animate-spin" />
               <span>Loading file...</span>
             </div>
           )}
 
-          {(repoError || filesError) && !loadingRepo && !loadingFiles && (
+          {(repoError || filesError || blobError) && !loadingRepo && !loadingFiles && !loadingBlob && (
             <div className="rounded-xl border border-red-500/20 bg-red-500/10 p-6 text-center">
               <AlertCircle className="mx-auto h-10 w-10 text-red-400 mb-2" />
-              <p className="text-sm text-red-400">{repoError ?? filesError}</p>
+              <p className="text-sm text-red-400">{repoError ?? filesError ?? blobError}</p>
             </div>
           )}
 
-          {!loadingRepo && !loadingFiles && !repoError && !filesError && (
+          {!loadingRepo && !loadingFiles && !loadingBlob && !repoError && !filesError && !blobError && (
             <div className="rounded-xl border border-border/60 bg-card overflow-hidden shadow-sm">
               {/* Breadcrumbs bar */}
               <div className="px-4 py-3 border-b border-border/60 bg-muted/40">

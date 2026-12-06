@@ -23,9 +23,12 @@ import { useAdmin } from '../hooks/useAdmin';
 import { useFileVisibility } from '../hooks/useFileVisibility';
 import { downloadFilteredZip } from '../lib/downloadFilteredZip';
 import { removeStoragePrefix } from '../lib/storageCleanup';
+import { deleteDriveFiles, downloadDriveCommitArchiveBytes } from '../lib/gdriveClient';
+import { deleteMegaNodes, downloadMegaCommitArchiveBytes } from '../lib/megaClient';
 import FileIndexMap from '../components/FileIndexMap';
 import {
   fetchCommitFileIndex,
+  invalidateCommitFileIndexCache,
   synthesizeLegacyFileIndex,
   type CommitFileIndex,
 } from '../lib/fileIndex';
@@ -50,7 +53,7 @@ const RepositoryPage: React.FC = () => {
   const {
     repoInfo, commits, activeCommit, files,
     loadingRepo, loadingFiles, repoError, filesError,
-    loadRepo, loadCommits, loadFiles, clearActiveCommit, setCommits,
+    loadRepo, loadCommits, loadFiles, ensureFileContent, clearActiveCommit, setCommits,
   } = useRepo();
   const { isAdmin } = useAdmin();
   const { visibilityMap, setVisibility } = useFileVisibility(repoInfo?.id);
@@ -67,9 +70,9 @@ const RepositoryPage: React.FC = () => {
   } | null>(null);
   const [copied, setCopied] = useState(false);
   const [deletingCommitId, setDeletingCommitId] = useState<string | null>(null);
-  const [expandedMdFiles, setExpandedMdFiles] = useState<Set<string>>(new Set(['readme.md']));
+  const [expandedMdFiles, setExpandedMdFiles] = useState<Set<string>>(() => new Set());
   // Tracks which files have been mounted at least once (avoids re-rendering on every toggle)
-  const [mountedMdFiles, setMountedMdFiles] = useState<Set<string>>(new Set(['readme.md']));
+  const [mountedMdFiles, setMountedMdFiles] = useState<Set<string>>(() => new Set());
 
   const branch = repoInfo?.default_branch ?? 'main';
   const repoUrl = `${window.location.origin}/repo/${resolvedOwner}/${resolvedRepo}`;
@@ -148,13 +151,24 @@ const RepositoryPage: React.FC = () => {
   const resolveCommitIndex = useCallback(
     async (commit: typeof commits[0]): Promise<CommitFileIndex> => {
       if (!repoInfo) throw new Error('Repository not loaded');
-      const existing = await fetchCommitFileIndex(repoInfo.id, commit.commit_hash);
+      const existing = await fetchCommitFileIndex(
+        repoInfo.id,
+        commit.commit_hash,
+        commit.storage_provider,
+      );
       if (existing) return existing;
 
       // Legacy fallback: synthesize index from loaded files or downloaded archive
       let commitFiles = activeCommit?.id === commit.id && files.length > 0 ? files : null;
       if (!commitFiles) {
-        const bytes = await downloadRepoArchiveBytes(repoInfo.id, commit.commit_hash);
+        const bytes =
+          commit.storage_provider === 'mega'
+            ? await downloadMegaCommitArchiveBytes(repoInfo.id, commit.commit_hash)
+            : commit.storage_provider === 'google_drive'
+              ? await downloadDriveCommitArchiveBytes(repoInfo.id, commit.commit_hash)
+              : await downloadRepoArchiveBytes(repoInfo.id, commit.commit_hash, {
+                  storageMode: commit.storage_mode,
+                });
         const extracted = await unzipBytesInWorker(bytes, true);
         commitFiles = extracted.map((f) => ({
           path: f.path,
@@ -249,7 +263,17 @@ const RepositoryPage: React.FC = () => {
 
     setDeletingCommitId(commit.id);
     try {
-      // 1. Recursively remove ALL archive artifacts from repo-storage (source.zip, file-index.json, manifest.json, chunks/part-*, etc.)
+      // 1. Recursively remove ALL archive artifacts from repo-storage, Google Drive, and/or MEGA
+      if (commit.storage_provider === 'mega' && commit.mega_folder_id) {
+        await deleteMegaNodes([commit.mega_folder_id]).catch((err) => {
+          console.warn('MEGA delete warning:', err);
+        });
+      }
+      if (commit.storage_provider === 'google_drive' && commit.drive_folder_id) {
+        await deleteDriveFiles([commit.drive_folder_id]).catch((err) => {
+          console.warn('Drive delete warning:', err);
+        });
+      }
       const prefix = `${repoInfo.id}/${commit.commit_hash}`;
       const { error: storageErr } = await removeStoragePrefix('repo-storage', prefix);
       if (storageErr) {
@@ -262,6 +286,8 @@ const RepositoryPage: React.FC = () => {
         .delete()
         .eq('id', commit.id);
       if (dbErr) throw dbErr;
+
+      invalidateCommitFileIndexCache(repoInfo.id, commit.commit_hash);
 
       // 3. Update local state & switch active commit if needed
       const remaining = commits.filter((c) => c.id !== commit.id);
@@ -296,7 +322,7 @@ const RepositoryPage: React.FC = () => {
   // Content is decoded lazily — only when expanded — to avoid blocking Main Thread
   // with TextDecoder().decode() on potentially dozens of .md files at mount time.
   const mdFilePaths = useMemo(() => files
-    .filter(f => f.path.toLowerCase().endsWith('.md') && f.content !== undefined)
+    .filter(f => f.path.toLowerCase().endsWith('.md'))
     .sort((a, b) => {
       const aIsReadme = a.path.toLowerCase() === 'readme.md';
       const bIsReadme = b.path.toLowerCase() === 'readme.md';
@@ -346,6 +372,7 @@ const RepositoryPage: React.FC = () => {
 
   const toggleMdFile = (path: string) => {
     const key = path.toLowerCase();
+    const currentlyExpanded = expandedMdFiles.has(key);
     setExpandedMdFiles(prev => {
       const next = new Set(prev);
       if (next.has(key)) {
@@ -357,6 +384,12 @@ const RepositoryPage: React.FC = () => {
       }
       return next;
     });
+    if (!currentlyExpanded && repoInfo && activeCommit) {
+      const target = files.find(f => f.path === path);
+      if (target && target.content === undefined) {
+        void ensureFileContent(repoInfo.id, activeCommit, path);
+      }
+    }
   };
 
   const isExpanded = (path: string) => expandedMdFiles.has(path.toLowerCase());
@@ -676,7 +709,7 @@ const RepositoryPage: React.FC = () => {
                                   }}
                                 >
                                   <div style={{ overflow: 'hidden' }}>
-                                    {mdRenderReady && isMounted(mdFile.path) ? (
+                                    {mdRenderReady && isMounted(mdFile.path) && files.find(f => f.path === mdFile.path)?.content !== undefined ? (
                                       <div className="p-4 sm:p-6 md:p-8 min-w-0 max-w-full">
                                         <div style={{ fontSize: '15px', lineHeight: '1.75' }}>
                                           <ReactMarkdown remarkPlugins={[remarkGfm]} components={mdComponents as never}>
@@ -750,24 +783,36 @@ const RepositoryPage: React.FC = () => {
               {activeTab === 'history' && (
                 <div className="rounded-xl border border-border/60 bg-card overflow-hidden shadow-sm mb-8">
                   <div className="bg-muted/40 px-4 py-3 border-b border-border/60 flex items-center gap-2 font-semibold text-sm">
-                    <History className="h-4 w-4" />
-                    Commit History
-                    <Badge variant="outline" className="ml-auto text-xs">{commits.length} commits</Badge>
+                    <History className="h-4 w-4 shrink-0" />
+                    <span>Commit History</span>
+                    <Badge variant="outline" className="ml-auto text-xs shrink-0">{commits.length} commits</Badge>
                   </div>
                   {commits.length === 0 ? (
                     <div className="py-16 text-center text-muted-foreground text-sm">No commits yet. Push your first version!</div>
                   ) : (
                     <div className="divide-y divide-border/40">
-                      {commits.map((commit, idx) => (
+                      {commits.map((commit, idx) => {
+                        const archiveBytes = commit.archive_size ?? 0;
+                        const chunkCount = commit.chunk_count ?? 1;
+                        const totalRepoBytes = commit.file_index_summary?.total_size_bytes ?? 0;
+                        const archiveMb = (archiveBytes / (1024 * 1024)).toFixed(2);
+                        const avgChunkMb = chunkCount > 1 && archiveBytes > 0
+                          ? (archiveBytes / chunkCount / (1024 * 1024)).toFixed(2)
+                          : null;
+                        const fullRepoMb = totalRepoBytes > archiveBytes
+                          ? (totalRepoBytes / (1024 * 1024)).toFixed(2)
+                          : null;
+
+                        return (
                         <div
                           key={commit.id}
                           className={cn(
-                            "flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3.5 sm:px-5 sm:py-4 transition-colors hover:bg-muted/30",
+                            "flex flex-col lg:flex-row lg:items-center justify-between gap-3 px-4 py-3.5 sm:px-5 sm:py-4 transition-colors hover:bg-muted/30 overflow-hidden",
                             activeCommit?.id === commit.id && "bg-blue-500/5"
                           )}
                         >
-                          <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
-                            <div className="flex-shrink-0 mt-0.5 sm:mt-0">
+                          <div className="flex items-start gap-3 min-w-0 flex-1">
+                            <div className="flex-shrink-0 mt-0.5">
                               <div className={cn(
                                 "h-8 w-8 rounded-full flex items-center justify-center text-xs font-bold shrink-0",
                                 idx === 0 ? 'bg-green-500/15 text-green-400 border border-green-500/30' : 'bg-muted text-muted-foreground border border-border/50'
@@ -776,47 +821,95 @@ const RepositoryPage: React.FC = () => {
                               </div>
                             </div>
                             <div className="flex-1 min-w-0">
-                              <p className="text-sm font-semibold text-foreground truncate">{commit.message}</p>
-                              <div className="flex flex-wrap items-center gap-2 mt-1">
+                              <p className="text-sm font-semibold text-foreground break-words line-clamp-2">{commit.message}</p>
+                              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 mt-1.5">
                                 <code className="text-xs font-mono text-blue-500 dark:text-blue-400 bg-blue-500/10 px-1.5 py-0.5 rounded border border-blue-500/20 whitespace-nowrap">
                                   {commit.commit_hash.slice(0, 7)}
                                 </code>
                                 <span className="text-xs text-muted-foreground flex items-center gap-1 whitespace-nowrap">
-                                  <Clock className="h-3 w-3" />{timeAgo(commit.created_at)}
+                                  <Clock className="h-3 w-3 shrink-0" />{timeAgo(commit.created_at)}
                                 </span>
                                 {activeCommit?.id === commit.id && (
                                   <Badge variant="outline" className="text-[10px] px-1.5 py-0 bg-blue-500/15 text-blue-400 border-blue-500/30 whitespace-nowrap">
                                     active
                                   </Badge>
                                 )}
-                                {commit.archive_size != null && commit.archive_size > 0 ? (
-                                  <span className="text-[11px] text-muted-foreground font-mono flex items-center gap-1 whitespace-nowrap">
-                                    <span>{(commit.archive_size / (1024 * 1024)).toFixed(2)} MB</span>
+                                {archiveBytes > 0 ? (
+                                  <span
+                                    title={
+                                      chunkCount > 1
+                                        ? `ขนาดรวมทั้งหมด ${archiveMb} MB แบ่งเป็น ${chunkCount} chunks (เฉลี่ย ~${avgChunkMb} MB/chunk)${fullRepoMb ? ` · ขนาดโปรเจกต์เต็ม ${fullRepoMb} MB` : ''}`
+                                        : `ขนาดรวม ${archiveMb} MB (1 chunk · direct)${fullRepoMb ? ` · ขนาดโปรเจกต์เต็ม ${fullRepoMb} MB` : ''}`
+                                    }
+                                    className="inline-flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground font-mono"
+                                  >
+                                    <span className="font-semibold text-foreground/90">
+                                      รวม {archiveMb} MB
+                                    </span>
                                     <span>·</span>
                                     <span>
-                                      {commit.chunk_count != null && commit.chunk_count > 1
-                                        ? `${commit.chunk_count} chunks`
+                                      {chunkCount > 1
+                                        ? `${chunkCount} chunks (~${avgChunkMb} MB/chunk)`
                                         : commit.chunk_count === 1
                                           ? '1 chunk (direct)'
                                           : 'archive'}
                                     </span>
+                                    {fullRepoMb && (
+                                      <span className="text-[10px] text-blue-400">
+                                        · โปรเจกต์เต็ม {fullRepoMb} MB
+                                      </span>
+                                    )}
                                   </span>
                                 ) : (
                                   <span className="text-[10px] text-muted-foreground/70 bg-muted/50 px-1.5 py-0.5 rounded border border-border/40 whitespace-nowrap">
                                     legacy archive
                                   </span>
                                 )}
+                                {isAdmin && repoInfo && (() => {
+                                  const provider = commit.storage_provider ?? 'supabase';
+                                  if (provider === 'mega') {
+                                    const megaPath = `AP-Cloud/repos/${repoInfo.id}/commits/${commit.commit_hash}`;
+                                    return (
+                                      <span
+                                        title={`MEGA: ${megaPath}${commit.mega_folder_id ? ` (folder: ${commit.mega_folder_id})` : ''}`}
+                                        className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border border-red-500/30 bg-red-500/10 text-red-500 whitespace-nowrap max-w-full"
+                                      >
+                                        <span>MEGA</span>
+                                      </span>
+                                    );
+                                  }
+                                  if (provider === 'google_drive') {
+                                    const drivePath = `AP-Cloud Storage/repos/${repoInfo.id}/commits/${commit.commit_hash}`;
+                                    return (
+                                      <span
+                                        title={`Google Drive: ${drivePath}${commit.drive_folder_id ? ` (id: ${commit.drive_folder_id})` : ''}`}
+                                        className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border border-blue-500/30 bg-blue-500/10 text-blue-500 whitespace-nowrap max-w-full"
+                                      >
+                                        <span>Google Drive</span>
+                                      </span>
+                                    );
+                                  }
+                                  const supaPath = `repo-storage/${repoInfo.id}/${commit.commit_hash}`;
+                                  return (
+                                    <span
+                                      title={`Supabase Storage: ${supaPath}`}
+                                      className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-500 whitespace-nowrap max-w-full"
+                                    >
+                                      <span>Supabase Storage</span>
+                                    </span>
+                                  );
+                                })()}
                               </div>
                             </div>
                           </div>
-                          <div className="flex items-center gap-2 shrink-0 pt-2 sm:pt-0 border-t border-border/30 sm:border-t-0 justify-end">
-                            <Button variant="outline" size="sm" className="h-7.5 px-3 text-xs gap-1.5" onClick={() => handleSelectCommit(commit)}>
+                          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0 pt-2 lg:pt-0 border-t border-border/30 lg:border-t-0 justify-end">
+                            <Button variant="outline" size="sm" className="h-7.5 px-2.5 sm:px-3 text-xs gap-1.5" onClick={() => handleSelectCommit(commit)}>
                               <FolderOpen className="h-3.5 w-3.5" /> Browse
                             </Button>
-                            <Button variant="outline" size="sm" className="h-7.5 px-3 text-xs gap-1.5" onClick={() => void handleOpenCommitMap(commit)}>
+                            <Button variant="outline" size="sm" className="h-7.5 px-2.5 sm:px-3 text-xs gap-1.5" onClick={() => void handleOpenCommitMap(commit)}>
                               <Network className="h-3.5 w-3.5" /> Map
                             </Button>
-                            <Button variant="outline" size="sm" className="h-7.5 px-3 text-xs gap-1.5" onClick={() => handleDownloadCommit(commit)}>
+                            <Button variant="outline" size="sm" className="h-7.5 px-2.5 sm:px-3 text-xs gap-1.5" onClick={() => handleDownloadCommit(commit)}>
                               <Download className="h-3.5 w-3.5" /> Download
                             </Button>
                             {isAdmin && (
@@ -838,7 +931,8 @@ const RepositoryPage: React.FC = () => {
                             )}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>

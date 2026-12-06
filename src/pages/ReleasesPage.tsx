@@ -17,6 +17,13 @@ import {
 } from 'lucide-react';
 import { useAdmin } from '../hooks/useAdmin';
 import { deleteReleaseStorageSafely } from '../lib/storageCleanup';
+import { resolveUploadProvider } from '../lib/storageRouting';
+import {
+  deleteDriveFiles,
+  initDriveReleaseUpload,
+  uploadBytesToDriveSession,
+} from '../lib/gdriveClient';
+import { deleteMegaNodes, uploadReleaseToMega } from '../lib/megaClient';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 const formatSize = (bytes: number) => {
@@ -495,14 +502,54 @@ const ReleasesPage: React.FC = () => {
 
     try {
       const safeName = file.name.replace(/\s+/g, '_');
-      // Storage path scoped to repo: releases/{repoId}/{version}/{filename}
-      const storagePath = `releases/${repoInfo.id}/${version.trim()}/${safeName}`;
+      const releaseProvider = resolveUploadProvider('releases');
+      let publicUrl = '';
+      let driveFileId: string | null = null;
+      let megaNodeId: string | null = null;
 
-      await uploadWithProgress(storagePath, file, (p) => setProgress(10 + p));
-      setProgress(65);
+      if (releaseProvider === 'mega') {
+        const megaRes = await uploadReleaseToMega({
+          repoId: repoInfo.id,
+          version: version.trim(),
+          filename: safeName,
+          file,
+          onProgress: (pct) => setProgress(10 + Math.round(pct * 0.65)),
+        });
+        megaNodeId = megaRes.file.nodeId;
+        publicUrl = `${supabaseUrl}/functions/v1/latest-version?repo_id=${encodeURIComponent(
+          repoInfo.id,
+        )}&action=download`;
+        setProgress(80);
+      } else if (releaseProvider === 'google_drive') {
+        const initRes = await initDriveReleaseUpload({
+          repoId: repoInfo.id,
+          version: version.trim(),
+          filename: safeName,
+          totalSize: file.size,
+          mimeType: file.type || 'application/octet-stream',
+        });
+        const uploadedDrive = await uploadBytesToDriveSession({
+          sessionUrl: initRes.session_url,
+          data: file,
+          mimeType: file.type || 'application/octet-stream',
+          onProgress: (pct) => setProgress(10 + Math.round(pct * 0.65)),
+        });
+        driveFileId = uploadedDrive.id;
+        publicUrl = `${supabaseUrl}/functions/v1/latest-version?repo_id=${encodeURIComponent(
+          repoInfo.id,
+        )}&action=download`;
+        setProgress(80);
+      } else {
+        // Storage path scoped to repo: releases/{repoId}/{version}/{filename}
+        const storagePath = `releases/${repoInfo.id}/${version.trim()}/${safeName}`;
 
-      const { data: urlData } = supabase.storage.from('updates').getPublicUrl(storagePath);
-      setProgress(80);
+        await uploadWithProgress(storagePath, file, (p) => setProgress(10 + p));
+        setProgress(65);
+
+        const { data: urlData } = supabase.storage.from('updates').getPublicUrl(storagePath);
+        publicUrl = urlData.publicUrl;
+        setProgress(80);
+      }
 
       const { data: inserted, error: dbError } = await supabase
         .from('releases')
@@ -511,16 +558,33 @@ const ReleasesPage: React.FC = () => {
           version: version.trim(),
           filename: safeName,
           size: file.size,
-          public_url: urlData.publicUrl,
+          public_url: publicUrl,
           release_notes: releaseNotes.trim() || null,
           is_public: isPublic,
           is_latest: false,
           repository_id: repoInfo.id,
+          storage_provider: releaseProvider,
+          ...(driveFileId ? { drive_file_id: driveFileId } : {}),
+          ...(megaNodeId ? { mega_node_id: megaNodeId } : {}),
         })
         .select('id')
         .single();
 
-      if (dbError) throw dbError;
+      if (dbError) {
+        if (megaNodeId) await deleteMegaNodes([megaNodeId]).catch(() => undefined);
+        if (driveFileId) await deleteDriveFiles([driveFileId]).catch(() => undefined);
+        throw dbError;
+      }
+
+      if ((releaseProvider === 'google_drive' || releaseProvider === 'mega') && inserted?.id) {
+        const finalProxyUrl = `${supabaseUrl}/functions/v1/latest-version?repo_id=${encodeURIComponent(
+          repoInfo.id,
+        )}&action=download&release_id=${encodeURIComponent(inserted.id)}`;
+        await supabase
+          .from('releases')
+          .update({ public_url: finalProxyUrl })
+          .eq('id', inserted.id);
+      }
 
       if (isLatest) {
         const { error: latestErr } = await supabase.rpc('set_latest_release_for_repo', {
@@ -598,7 +662,23 @@ const ReleasesPage: React.FC = () => {
       version,
       filename,
     };
-    await deleteReleaseStorageSafely(release, releases);
+    if (
+      'storage_provider' in release &&
+      release.storage_provider === 'mega' &&
+      'mega_node_id' in release &&
+      release.mega_node_id
+    ) {
+      await deleteMegaNodes([release.mega_node_id]).catch(() => undefined);
+    } else if (
+      'storage_provider' in release &&
+      release.storage_provider === 'google_drive' &&
+      'drive_file_id' in release &&
+      release.drive_file_id
+    ) {
+      await deleteDriveFiles([release.drive_file_id]).catch(() => undefined);
+    } else {
+      await deleteReleaseStorageSafely(release, releases);
+    }
     await supabase.from('releases').delete().eq('id', id);
     setReleases(prev => prev.filter(r => r.id !== id));
     showAlert('success', 'Release deleted.');

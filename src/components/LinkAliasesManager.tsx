@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { supabase, supabaseUrl } from '../supabaseClient';
 import type { LinkAlias } from '../supabaseClient';
+import { deleteDriveFiles } from '../lib/gdriveClient';
+import { deleteMegaNodes } from '../lib/megaClient';
 import { cn } from '@/lib/utils';
 import {
   Link as LinkIcon, Copy, Check, Plus, Pencil, Trash2,
@@ -503,6 +505,12 @@ const AliasRow: React.FC<AliasRowProps> = ({ alias, repoId, onEdit, onDeleted, i
   const handleDelete = async () => {
     if (!window.confirm(`Delete alias "${alias.slug}"? Client apps using this URL will stop working.`)) return;
     setDeleting(true);
+    if (alias.mega_node_id) {
+      await deleteMegaNodes([alias.mega_node_id]).catch(() => undefined);
+    }
+    if (alias.drive_file_id) {
+      await deleteDriveFiles([alias.drive_file_id]).catch(() => undefined);
+    }
     const { error } = await supabase.from('link_aliases').delete().eq('id', alias.id);
     if (!error) onDeleted(alias.id);
     else setDeleting(false);

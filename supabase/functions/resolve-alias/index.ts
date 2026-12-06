@@ -16,6 +16,8 @@
 //   release_id=<uuid> — Return a specific release by its UUID.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { downloadFileBytes } from '../_shared/gdrive.ts';
+import { downloadMegaBytes } from '../_shared/mega.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -115,7 +117,7 @@ Deno.serve(async (req: Request) => {
 
     const { data: alias, error: dbError } = await supabase
       .from('link_aliases')
-      .select('target_url, description')
+      .select('target_url, description, drive_file_id, mega_node_id')
       .eq('repository_id', repoId)
       .eq('slug', slug)
       .single();
@@ -127,7 +129,12 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const { target_url } = alias;
+    const { target_url, drive_file_id, mega_node_id } = alias as {
+      target_url: string;
+      description: string | null;
+      drive_file_id?: string | null;
+      mega_node_id?: string | null;
+    };
 
     // ── 3a. Multi-version / specific-version queries (&all=true / &version / &release_id) ──
     if (isAllMode || versionParam || releaseIdParam) {
@@ -229,7 +236,7 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // ── 3b. Redirect mode (default target_url) ──────────────────────────────
+    // ── 3b. Redirect mode (default target_url or Drive alias stream) ─────────
     if (mode === 'redirect') {
       try {
         fetch(`${Deno.env.get('SUPABASE_URL')}/functions/v1/track-analytics`, {
@@ -250,31 +257,46 @@ Deno.serve(async (req: Request) => {
         console.error(e);
       }
 
+      const redirectTarget = mega_node_id
+        ? `${supabaseUrl}/functions/v1/mega-storage?action=stream&kind=alias&repo_id=${encodeURIComponent(repoId)}&slug=${encodeURIComponent(slug)}`
+        : drive_file_id
+          ? `${supabaseUrl}/functions/v1/gdrive-storage?action=stream&kind=alias&repo_id=${encodeURIComponent(repoId)}&slug=${encodeURIComponent(slug)}`
+          : target_url;
+
       return new Response(null, {
         status: 302,
         headers: {
           ...corsHeaders,
-          Location: target_url,
+          Location: redirectTarget,
           'Cache-Control': 'no-store',
         },
       });
     }
 
-    // ── 3c. Proxy mode (default — unchanged for latest version check) ────────
-    const upstream = await fetch(target_url, {
-      headers: { 'User-Agent': 'AP-Cloud-ResolveAlias/1.0' },
-    });
+    // ── 3c. Proxy mode (MEGA / Google Drive JSON if set, else target_url) ─────
+    let rawBody = '';
+    if (mega_node_id) {
+      const megaBytes = await downloadMegaBytes(mega_node_id);
+      rawBody = new TextDecoder().decode(megaBytes);
+    } else if (drive_file_id) {
+      const driveBytes = await downloadFileBytes(drive_file_id);
+      rawBody = new TextDecoder().decode(driveBytes);
+    } else {
+      const upstream = await fetch(target_url, {
+        headers: { 'User-Agent': 'AP-Cloud-ResolveAlias/1.0' },
+      });
 
-    if (!upstream.ok) {
-      return new Response(
-        JSON.stringify({
-          error: `Target URL returned ${upstream.status}. Check the alias configuration.`,
-        }),
-        { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      );
+      if (!upstream.ok) {
+        return new Response(
+          JSON.stringify({
+            error: `Target URL returned ${upstream.status}. Check the alias configuration.`,
+          }),
+          { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+        );
+      }
+
+      rawBody = await upstream.text();
     }
-
-    const rawBody = await upstream.text();
 
     let parsedJson: unknown;
     try {

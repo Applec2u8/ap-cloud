@@ -27,16 +27,96 @@
 //         Deletes any partial chunks/artifacts for that commit_hash without creating a commit.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.0';
+import {
+  createResumableUploadSession,
+  deleteFileOrFolder,
+  downloadFileBytes,
+  ensureCommitFolder,
+  getDefaultStorageProvider,
+  isGoogleDriveConfigured,
+  uploadChunkToResumableSession,
+  uploadFile,
+} from '../_shared/gdrive.ts';
+import {
+  deleteMegaNode,
+  downloadMegaBytes,
+  ensureMegaCommitFolder,
+  isMegaConfigured,
+  uploadBytesToMega,
+  uploadStreamToMega,
+} from '../_shared/mega.ts';
 import { unzipSync, zipSync } from 'https://esm.sh/fflate@0.8.2';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Authorization, apikey, Content-Type, x-upload-token, x-commit-message, x-action, x-commit-hash, x-chunk-index, x-total-chunks, x-total-size, x-parent-commit, x-base-commit, x-upload-mode',
+    'Authorization, apikey, Content-Type, x-upload-token, x-commit-message, x-action, x-commit-hash, x-chunk-index, x-total-chunks, x-total-size, x-parent-commit, x-base-commit, x-upload-mode, x-storage-provider',
   'Access-Control-Expose-Headers':
-    'X-AP-Upload-Status, X-AP-Commit-Hash, X-AP-Storage-Mode, X-AP-Archive-Size, X-AP-Chunk-Index, X-AP-Chunk-Count, X-AP-File-Count, X-AP-Added-Count, X-AP-Modified-Count, X-AP-Unchanged-Count, X-AP-Index-Path',
+    'X-AP-Upload-Status, X-AP-Commit-Hash, X-AP-Storage-Mode, X-AP-Storage-Provider, X-AP-Archive-Size, X-AP-Chunk-Index, X-AP-Chunk-Count, X-AP-File-Count, X-AP-Added-Count, X-AP-Modified-Count, X-AP-Unchanged-Count, X-AP-Index-Path',
 };
+
+type StorageProvider = 'supabase' | 'google_drive' | 'mega';
+
+async function resolveCommitStorageProvider(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  supabase: any,
+  requestedProvider: string,
+  targetKind: 'source_zip' | 'chunk_main_fresh',
+): Promise<StorageProvider> {
+  const cleanReq = requestedProvider.trim().toLowerCase();
+  let candidate: string =
+    cleanReq === 'mega' || cleanReq === 'google_drive' || cleanReq === 'supabase'
+      ? cleanReq
+      : '';
+
+  // Read admin-configured DB routing when request did not explicitly override
+  if (!candidate) {
+    try {
+      const { data: settingsRow } = await supabase
+        .from('app_access_settings')
+        .select('storage_routing')
+        .eq('id', 'default')
+        .maybeSingle();
+
+      const routing = settingsRow?.storage_routing as
+        | {
+            sourceZip?: string;
+            chunkMainFresh?: string;
+            overrideMode?: string;
+          }
+        | null
+        | undefined;
+
+      if (routing && typeof routing === 'object') {
+        if (routing.overrideMode === 'all_mega') candidate = 'mega';
+        else if (routing.overrideMode === 'all_google_drive') candidate = 'google_drive';
+        else if (routing.overrideMode === 'all_supabase') candidate = 'supabase';
+        else if (targetKind === 'chunk_main_fresh' && routing.chunkMainFresh) {
+          candidate = routing.chunkMainFresh;
+        } else if (routing.sourceZip) {
+          candidate = routing.sourceZip;
+        }
+      }
+    } catch {
+      // Ignore gracefully if storage_routing column does not exist yet
+    }
+  }
+
+  // Fallback to Edge Function env STORAGE_DEFAULT_PROVIDER
+  if (!candidate) {
+    const envProv = (Deno.env.get('STORAGE_DEFAULT_PROVIDER') ?? '').trim().toLowerCase();
+    if (envProv === 'mega' || envProv === 'google_drive' || envProv === 'supabase') {
+      candidate = envProv;
+    } else {
+      candidate = getDefaultStorageProvider();
+    }
+  }
+
+  if (candidate === 'mega' && isMegaConfigured()) return 'mega';
+  if (candidate === 'google_drive' && isGoogleDriveConfigured()) return 'google_drive';
+  return 'supabase';
+}
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB Supabase Storage single-object quota
 const BUCKET = 'repo-storage';
@@ -373,12 +453,39 @@ async function fetchLatestParentIndex(
   }
 
   if (resolvedParent) {
-    const { data: prevIdxBlob } = await supabase.storage
-      .from(BUCKET)
-      .download(`${repoId}/${resolvedParent}/file-index.json`);
-    if (prevIdxBlob) {
+    let prevText: string | null = null;
+    try {
+      const { data: parentRow } = await supabase
+        .from('commits')
+        .select('storage_provider, mega_index_node_id, drive_index_file_id')
+        .eq('repo_id', repoId)
+        .eq('commit_hash', resolvedParent)
+        .maybeSingle();
+
+      if (parentRow?.storage_provider === 'mega' && parentRow?.mega_index_node_id) {
+        const bytes = await downloadMegaBytes(parentRow.mega_index_node_id);
+        prevText = new TextDecoder().decode(bytes);
+      } else if (
+        parentRow?.storage_provider === 'google_drive' &&
+        parentRow?.drive_index_file_id
+      ) {
+        const bytes = await downloadFileBytes(parentRow.drive_index_file_id);
+        prevText = new TextDecoder().decode(bytes);
+      } else {
+        const { data: prevIdxBlob } = await supabase.storage
+          .from(BUCKET)
+          .download(`${repoId}/${resolvedParent}/file-index.json`);
+        if (prevIdxBlob) {
+          prevText = await prevIdxBlob.text();
+        }
+      }
+    } catch {
+      // ignore missing parent index
+    }
+
+    if (prevText) {
       try {
-        const parsed = JSON.parse(await prevIdxBlob.text());
+        const parsed = JSON.parse(prevText);
         if (Array.isArray(parsed?.files)) {
           for (const f of parsed.files) {
             if (f?.path) {
@@ -418,6 +525,8 @@ async function buildAndSaveEdgeFileIndex(
     uploadMode?: 'delta' | 'full';
     inheritedPaths?: string[] | null;
     sha256Map?: Map<string, string> | null;
+    driveCommitFolderId?: string | null;
+    megaCommitFolderId?: string | null;
   },
 ) {
   const {
@@ -589,14 +698,48 @@ async function buildAndSaveEdgeFileIndex(
   };
 
   const indexPath = `${repoId}/${commitHash}/file-index.json`;
-  await supabase.storage
-    .from(BUCKET)
-    .upload(indexPath, new Blob([JSON.stringify(fileIndex)], { type: 'application/json' }), {
-      contentType: 'application/json',
-      upsert: true,
-    });
+  const indexJson = JSON.stringify(fileIndex);
+  let driveIndexFileId: string | null = null;
+  let megaIndexNodeId: string | null = null;
 
-  return { fileIndex, summary, parentCommitHash: resolvedParent, indexPath };
+  if (params.megaCommitFolderId) {
+    const { commitFolder } = await ensureMegaCommitFolder(
+      repoId,
+      commitHash,
+      null,
+      params.megaCommitFolderId,
+    );
+    const uploadedIdx = await uploadBytesToMega({
+      name: 'file-index.json',
+      targetFolder: commitFolder,
+      content: indexJson,
+    });
+    megaIndexNodeId = uploadedIdx.nodeId;
+  } else if (params.driveCommitFolderId) {
+    const uploadedIdx = await uploadFile({
+      name: 'file-index.json',
+      parentId: params.driveCommitFolderId,
+      content: indexJson,
+      mimeType: 'application/json',
+    });
+    driveIndexFileId = uploadedIdx.id;
+  } else {
+    await supabase.storage
+      .from(BUCKET)
+      .upload(indexPath, new Blob([indexJson], { type: 'application/json' }), {
+        contentType: 'application/json',
+        upsert: true,
+      });
+  }
+
+  return {
+    fileIndex,
+    summary,
+    parentCommitHash: resolvedParent,
+    indexPath,
+    driveIndexFileId,
+    megaIndexNodeId,
+  };
 }
 
 async function insertCommitRecord(
@@ -611,6 +754,13 @@ async function insertCommitRecord(
     storageMode: 'direct' | 'merged' | 'chunked';
     fileIndexSummary?: Record<string, unknown> | null;
     parentCommitHash?: string | null;
+    storageProvider?: 'supabase' | 'google_drive' | 'mega';
+    driveFolderId?: string | null;
+    driveArchiveFileId?: string | null;
+    driveIndexFileId?: string | null;
+    megaFolderId?: string | null;
+    megaArchiveNodeId?: string | null;
+    megaIndexNodeId?: string | null;
   },
 ) {
   let { data: commitRow, error: commitErr } = await supabase
@@ -624,6 +774,13 @@ async function insertCommitRecord(
       storage_mode: params.storageMode,
       ...(params.fileIndexSummary ? { file_index_summary: params.fileIndexSummary } : {}),
       ...(params.parentCommitHash ? { parent_commit_hash: params.parentCommitHash } : {}),
+      ...(params.storageProvider ? { storage_provider: params.storageProvider } : {}),
+      ...(params.driveFolderId ? { drive_folder_id: params.driveFolderId } : {}),
+      ...(params.driveArchiveFileId ? { drive_archive_file_id: params.driveArchiveFileId } : {}),
+      ...(params.driveIndexFileId ? { drive_index_file_id: params.driveIndexFileId } : {}),
+      ...(params.megaFolderId ? { mega_folder_id: params.megaFolderId } : {}),
+      ...(params.megaArchiveNodeId ? { mega_archive_node_id: params.megaArchiveNodeId } : {}),
+      ...(params.megaIndexNodeId ? { mega_index_node_id: params.megaIndexNodeId } : {}),
     })
     .select('id, commit_hash, message, created_at')
     .single();
@@ -1127,10 +1284,198 @@ Deno.serve(async (req: Request) => {
       }
 
       const finalMessage = commitMessage || 'Automated chunked direct upload';
+      const requestedFinalProvider =
+        url.searchParams.get('storage_provider') ??
+        req.headers.get('x-storage-provider') ??
+        (typeof parsedJsonBody?.storage_provider === 'string'
+          ? parsedJsonBody.storage_provider
+          : '');
+      const effectiveProvider = await resolveCommitStorageProvider(
+        supabase,
+        requestedFinalProvider,
+        'chunk_main_fresh',
+      );
+
       let finalStorageMode: 'merged' | 'chunked' = 'chunked';
       let finalStoragePath = `${repoId}/${commitHash}/manifest.json`;
+      let finalMegaFolderId: string | null = null;
+      let finalMegaArchiveNodeId: string | null = null;
+      let finalDriveFolderId: string | null = null;
+      let finalDriveArchiveFileId: string | null = null;
+      let preParsedEntries: ParsedZipEntryMeta[] | null = null;
 
-      if (computedTotalSize > MAX_UPLOAD_BYTES) {
+      if (effectiveProvider === 'mega') {
+        try {
+          preParsedEntries = await readChunkedZipCentralDirectory(
+            supabaseUrl,
+            supabaseServiceKey,
+            repoId,
+            commitHash,
+            chunkSizes,
+          );
+        } catch {
+          preParsedEntries = [];
+        }
+
+        try {
+          const { data: repoMegaRow } = await supabase
+            .from('repositories')
+            .select('mega_folder_id')
+            .eq('id', repoId)
+            .maybeSingle();
+
+          const { repoFolderId, commitFolderId, commitFolder } = await ensureMegaCommitFolder(
+            repoId,
+            commitHash,
+            repoMegaRow?.mega_folder_id,
+          );
+          finalMegaFolderId = commitFolderId;
+
+          if (repoMegaRow && !repoMegaRow.mega_folder_id && repoFolderId) {
+            await supabase
+              .from('repositories')
+              .update({ mega_folder_id: repoFolderId })
+              .eq('id', repoId);
+          }
+
+          const megaStream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              try {
+                for (let i = 0; i < totalChunks; i++) {
+                  const cUrl = `${supabaseUrl}/storage/v1/object/${BUCKET}/${repoId}/${commitHash}/chunks/part-${i}`;
+                  const cRes = await fetch(cUrl, {
+                    headers: {
+                      Authorization: `Bearer ${supabaseServiceKey}`,
+                      apikey: supabaseServiceKey,
+                    },
+                  });
+                  if (!cRes.ok || !cRes.body) {
+                    throw new Error(`Failed to read chunk ${i} (${cRes.status})`);
+                  }
+                  const reader = cRes.body.getReader();
+                  while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (value && value.byteLength > 0) controller.enqueue(value);
+                  }
+                }
+                controller.close();
+              } catch (e) {
+                controller.error(e);
+              }
+            },
+          });
+
+          const uploaded = await uploadStreamToMega({
+            name: 'source.zip',
+            targetFolder: commitFolder,
+            stream: megaStream,
+            sizeBytes: computedTotalSize,
+          });
+          finalMegaArchiveNodeId = uploaded.nodeId;
+          finalStorageMode = computedTotalSize > MAX_UPLOAD_BYTES ? 'chunked' : 'merged';
+          finalStoragePath = `AP-Cloud/repos/${repoId}/commits/${commitHash}/source.zip`;
+
+          const chunkPaths = Array.from(
+            { length: totalChunks },
+            (_, i) => `${repoId}/${commitHash}/chunks/part-${i}`,
+          );
+          await supabase.storage.from(BUCKET).remove(chunkPaths);
+        } catch (megaErr: unknown) {
+          if (finalMegaFolderId) {
+            await deleteMegaNode(finalMegaFolderId).catch(() => undefined);
+          }
+          await cleanupCommitArtifacts(supabase, repoId, commitHash, totalChunks);
+          const mMsg = megaErr instanceof Error ? megaErr.message : String(megaErr);
+          return jsonResponse({ error: `MEGA finalize failed (rolled back): ${mMsg}` }, 500);
+        }
+      } else if (effectiveProvider === 'google_drive') {
+        try {
+          preParsedEntries = await readChunkedZipCentralDirectory(
+            supabaseUrl,
+            supabaseServiceKey,
+            repoId,
+            commitHash,
+            chunkSizes,
+          );
+        } catch {
+          preParsedEntries = [];
+        }
+
+        try {
+          const { data: repoDriveRow } = await supabase
+            .from('repositories')
+            .select('drive_folder_id')
+            .eq('id', repoId)
+            .maybeSingle();
+
+          const { repoFolderId, commitFolderId } = await ensureCommitFolder(
+            repoId,
+            commitHash,
+            repoDriveRow?.drive_folder_id,
+          );
+          finalDriveFolderId = commitFolderId;
+
+          if (repoDriveRow && !repoDriveRow.drive_folder_id) {
+            await supabase
+              .from('repositories')
+              .update({ drive_folder_id: repoFolderId })
+              .eq('id', repoId);
+          }
+
+          const sessionUrl = await createResumableUploadSession({
+            name: 'source.zip',
+            parentId: commitFolderId,
+            mimeType: 'application/zip',
+            totalSizeBytes: computedTotalSize,
+          });
+
+          let offset = 0;
+          for (let i = 0; i < totalChunks; i++) {
+            const cUrl = `${supabaseUrl}/storage/v1/object/${BUCKET}/${repoId}/${commitHash}/chunks/part-${i}`;
+            const cRes = await fetch(cUrl, {
+              headers: {
+                Authorization: `Bearer ${supabaseServiceKey}`,
+                apikey: supabaseServiceKey,
+              },
+            });
+            if (!cRes.ok) throw new Error(`Failed to read chunk ${i} (${cRes.status})`);
+            const chunkBytes = new Uint8Array(await cRes.arrayBuffer());
+            const putRes = await uploadChunkToResumableSession({
+              sessionUrl,
+              chunk: chunkBytes,
+              startByte: offset,
+              endByteInclusive: offset + chunkBytes.byteLength - 1,
+              totalSizeBytes: computedTotalSize,
+              mimeType: 'application/zip',
+            });
+            offset += chunkBytes.byteLength;
+            if (putRes.completed && putRes.file?.id) {
+              finalDriveArchiveFileId = putRes.file.id;
+            }
+          }
+
+          if (!finalDriveArchiveFileId) {
+            throw new Error('Google Drive resumable upload did not return file ID');
+          }
+
+          finalStorageMode = computedTotalSize > MAX_UPLOAD_BYTES ? 'chunked' : 'merged';
+          finalStoragePath = `AP-Cloud Storage/repos/${repoId}/commits/${commitHash}/source.zip`;
+
+          const chunkPaths = Array.from(
+            { length: totalChunks },
+            (_, i) => `${repoId}/${commitHash}/chunks/part-${i}`,
+          );
+          await supabase.storage.from(BUCKET).remove(chunkPaths);
+        } catch (driveErr: unknown) {
+          if (finalDriveFolderId) {
+            await deleteFileOrFolder(finalDriveFolderId).catch(() => undefined);
+          }
+          await cleanupCommitArtifacts(supabase, repoId, commitHash, totalChunks);
+          const dMsg = driveErr instanceof Error ? driveErr.message : String(driveErr);
+          return jsonResponse({ error: `Google Drive finalize failed (rolled back): ${dMsg}` }, 500);
+        }
+      } else if (computedTotalSize > MAX_UPLOAD_BYTES) {
         // Save manifest.json and keep chunks intact (same format as Manual Upload > 50 MB)
         const manifest = JSON.stringify({
           version: 1,
@@ -1232,29 +1577,31 @@ Deno.serve(async (req: Request) => {
                 ? parsedJsonBody.base_commit
                 : ''),
       ) || null;
-      let parsedEntries: ParsedZipEntryMeta[] = [];
-      try {
-        if (finalStorageMode === 'merged') {
-          const { data: mergedBlob } = await supabase.storage.from(BUCKET).download(finalStoragePath);
-          if (mergedBlob) {
-            const mergedBytes = new Uint8Array(await mergedBlob.arrayBuffer());
-            parsedEntries = parseZipCentralDirectory(mergedBytes);
-            const serverShaMap = await computeZipEntrySha256Map(mergedBytes);
-            for (const [k, v] of serverShaMap.entries()) {
-              if (!clientSha256Map.has(k)) clientSha256Map.set(k, v);
+      let parsedEntries: ParsedZipEntryMeta[] = preParsedEntries ?? [];
+      if (preParsedEntries === null) {
+        try {
+          if (finalStorageMode === 'merged') {
+            const { data: mergedBlob } = await supabase.storage.from(BUCKET).download(finalStoragePath);
+            if (mergedBlob) {
+              const mergedBytes = new Uint8Array(await mergedBlob.arrayBuffer());
+              parsedEntries = parseZipCentralDirectory(mergedBytes);
+              const serverShaMap = await computeZipEntrySha256Map(mergedBytes);
+              for (const [k, v] of serverShaMap.entries()) {
+                if (!clientSha256Map.has(k)) clientSha256Map.set(k, v);
+              }
             }
+          } else {
+            parsedEntries = await readChunkedZipCentralDirectory(
+              supabaseUrl,
+              supabaseServiceKey,
+              repoId,
+              commitHash,
+              chunkSizes,
+            );
           }
-        } else {
-          parsedEntries = await readChunkedZipCentralDirectory(
-            supabaseUrl,
-            supabaseServiceKey,
-            repoId,
-            commitHash,
-            chunkSizes,
-          );
+        } catch {
+          // non-fatal — index can still be saved with empty/minimal entries
         }
-      } catch {
-        // non-fatal — index can still be saved with empty/minimal entries
       }
 
       const indexMeta = await buildAndSaveEdgeFileIndex(supabase, {
@@ -1267,6 +1614,8 @@ Deno.serve(async (req: Request) => {
         uploadMode,
         inheritedPaths,
         sha256Map: clientSha256Map,
+        driveCommitFolderId: finalDriveFolderId,
+        megaCommitFolderId: finalMegaFolderId,
       });
 
       // 3. Insert commit row ONLY after storage + file-index.json are 100% verified
@@ -1279,9 +1628,18 @@ Deno.serve(async (req: Request) => {
         storageMode: finalStorageMode,
         fileIndexSummary: indexMeta.summary as unknown as Record<string, unknown>,
         parentCommitHash: indexMeta.parentCommitHash,
+        storageProvider: effectiveProvider,
+        driveFolderId: finalDriveFolderId,
+        driveArchiveFileId: finalDriveArchiveFileId,
+        driveIndexFileId: indexMeta.driveIndexFileId,
+        megaFolderId: finalMegaFolderId,
+        megaArchiveNodeId: finalMegaArchiveNodeId,
+        megaIndexNodeId: indexMeta.megaIndexNodeId,
       });
 
       if (commitErr) {
+        if (finalMegaFolderId) await deleteMegaNode(finalMegaFolderId).catch(() => undefined);
+        if (finalDriveFolderId) await deleteFileOrFolder(finalDriveFolderId).catch(() => undefined);
         await cleanupCommitArtifacts(supabase, repoId, commitHash, totalChunks);
         return jsonResponse({ error: `Failed to record commit (rolled back): ${commitErr.message}` }, 500);
       }
@@ -1292,10 +1650,25 @@ Deno.serve(async (req: Request) => {
         .eq('id', linkRow.id)
         .then(() => undefined, (e) => console.error('last_used_at update err:', e));
 
+      const modeBStorageLocation =
+        effectiveProvider === 'mega'
+          ? `AP-Cloud/repos/${repoId}/commits/${commitHash}`
+          : effectiveProvider === 'google_drive'
+            ? `AP-Cloud Storage/repos/${repoId}/commits/${commitHash}`
+            : `repo-storage/${repoId}/${commitHash}`;
+
       return jsonResponse(
         {
           success: true,
           mode: finalStorageMode,
+          storage_provider: effectiveProvider,
+          storage_location: modeBStorageLocation,
+          ...(finalMegaFolderId ? { mega_folder_id: finalMegaFolderId } : {}),
+          ...(finalMegaArchiveNodeId ? { mega_archive_node_id: finalMegaArchiveNodeId } : {}),
+          ...(indexMeta.megaIndexNodeId ? { mega_index_node_id: indexMeta.megaIndexNodeId } : {}),
+          ...(finalDriveFolderId ? { drive_folder_id: finalDriveFolderId } : {}),
+          ...(finalDriveArchiveFileId ? { drive_archive_file_id: finalDriveArchiveFileId } : {}),
+          ...(indexMeta.driveIndexFileId ? { drive_index_file_id: indexMeta.driveIndexFileId } : {}),
           repository_id: repoId,
           repository_name: repo.name,
           commit: commitRow,
@@ -1310,6 +1683,7 @@ Deno.serve(async (req: Request) => {
           'X-AP-Upload-Status': 'committed',
           'X-AP-Commit-Hash': commitHash,
           'X-AP-Storage-Mode': finalStorageMode,
+          'X-AP-Storage-Provider': effectiveProvider,
           'X-AP-Archive-Size': String(computedTotalSize),
           'X-AP-Chunk-Count': String(totalChunks),
           'X-AP-File-Count': String(indexMeta.summary.total_files),
@@ -1489,17 +1863,113 @@ Deno.serve(async (req: Request) => {
     const commitHash = normalizeCommitHash(customHash) || generateCommitHash();
     const finalMessage = commitMessage || 'Automated direct upload';
 
-    // 6. Upload source.zip to repo-storage
-    const storagePath = `${repoId}/${commitHash}/source.zip`;
-    const { error: uploadErr } = await supabase.storage
-      .from(BUCKET)
-      .upload(storagePath, zipBytes, {
-        contentType: 'application/zip',
-        upsert: true,
-      });
+    // 6. Upload source.zip (MEGA / Google Drive / Supabase repo-storage)
+    const requestedProvider =
+      url.searchParams.get('storage_provider') ??
+      req.headers.get('x-storage-provider') ??
+      (typeof parsedJsonBody?.storage_provider === 'string'
+        ? parsedJsonBody.storage_provider
+        : '');
+    const effectiveProvider = await resolveCommitStorageProvider(
+      supabase,
+      requestedProvider,
+      'source_zip',
+    );
+    const useMega = effectiveProvider === 'mega';
+    const useGoogleDrive = effectiveProvider === 'google_drive';
+    const storagePath =
+      effectiveProvider === 'mega'
+        ? `AP-Cloud/repos/${repoId}/commits/${commitHash}/source.zip`
+        : effectiveProvider === 'google_drive'
+          ? `AP-Cloud Storage/repos/${repoId}/commits/${commitHash}/source.zip`
+          : `${repoId}/${commitHash}/source.zip`;
+    let driveCommitFolderId: string | null = null;
+    let driveArchiveFileId: string | null = null;
+    let megaCommitFolderId: string | null = null;
+    let megaArchiveNodeId: string | null = null;
 
-    if (uploadErr) {
-      return jsonResponse({ error: `Storage upload failed: ${uploadErr.message}` }, 500);
+    if (useMega) {
+      try {
+        const { data: repoMegaRow } = await supabase
+          .from('repositories')
+          .select('mega_folder_id')
+          .eq('id', repoId)
+          .maybeSingle();
+
+        const { repoFolderId, commitFolderId, commitFolder } = await ensureMegaCommitFolder(
+          repoId,
+          commitHash,
+          repoMegaRow?.mega_folder_id,
+        );
+        megaCommitFolderId = commitFolderId;
+
+        if (repoMegaRow && !repoMegaRow.mega_folder_id && repoFolderId) {
+          await supabase
+            .from('repositories')
+            .update({ mega_folder_id: repoFolderId })
+            .eq('id', repoId);
+        }
+
+        const uploadedArchive = await uploadBytesToMega({
+          name: 'source.zip',
+          targetFolder: commitFolder,
+          content: zipBytes,
+        });
+        megaArchiveNodeId = uploadedArchive.nodeId;
+      } catch (megaErr: unknown) {
+        if (megaCommitFolderId) {
+          await deleteMegaNode(megaCommitFolderId).catch(() => undefined);
+        }
+        const mMsg = megaErr instanceof Error ? megaErr.message : String(megaErr);
+        return jsonResponse({ error: `MEGA upload failed: ${mMsg}` }, 500);
+      }
+    } else if (useGoogleDrive) {
+      try {
+        const { data: repoDriveRow } = await supabase
+          .from('repositories')
+          .select('drive_folder_id')
+          .eq('id', repoId)
+          .maybeSingle();
+
+        const { repoFolderId, commitFolderId } = await ensureCommitFolder(
+          repoId,
+          commitHash,
+          repoDriveRow?.drive_folder_id,
+        );
+        driveCommitFolderId = commitFolderId;
+
+        if (repoDriveRow && !repoDriveRow.drive_folder_id) {
+          await supabase
+            .from('repositories')
+            .update({ drive_folder_id: repoFolderId })
+            .eq('id', repoId);
+        }
+
+        const uploadedArchive = await uploadFile({
+          name: 'source.zip',
+          parentId: commitFolderId,
+          content: zipBytes,
+          mimeType: 'application/zip',
+        });
+        driveArchiveFileId = uploadedArchive.id;
+      } catch (driveErr: unknown) {
+        if (driveCommitFolderId) {
+          await deleteFileOrFolder(driveCommitFolderId).catch(() => undefined);
+        }
+        const dMsg = driveErr instanceof Error ? driveErr.message : String(driveErr);
+        return jsonResponse({ error: `Google Drive upload failed: ${dMsg}` }, 500);
+      }
+    } else {
+      const { error: uploadErr } = await supabase.storage
+        .from(BUCKET)
+        .upload(storagePath, zipBytes, {
+          contentType: 'application/zip',
+          upsert: true,
+        });
+
+      if (uploadErr) {
+        return jsonResponse({ error: `Storage upload failed: ${uploadErr.message}` }, 500);
+      }
     }
 
     // 6b. Build & save File Index from ZIP Central Directory + SHA-256
@@ -1533,6 +2003,8 @@ Deno.serve(async (req: Request) => {
       uploadMode,
       inheritedPaths,
       sha256Map: clientSha256Map,
+      driveCommitFolderId,
+      megaCommitFolderId,
     });
 
     // 7. Insert commit record into commits table (with safe fallback if optional columns don't exist yet)
@@ -1545,11 +2017,24 @@ Deno.serve(async (req: Request) => {
       storageMode: 'direct',
       fileIndexSummary: singleIndexMeta.summary as unknown as Record<string, unknown>,
       parentCommitHash: singleIndexMeta.parentCommitHash,
+      storageProvider: useMega ? 'mega' : useGoogleDrive ? 'google_drive' : 'supabase',
+      driveFolderId: driveCommitFolderId,
+      driveArchiveFileId,
+      driveIndexFileId: singleIndexMeta.driveIndexFileId,
+      megaFolderId: megaCommitFolderId,
+      megaArchiveNodeId,
+      megaIndexNodeId: singleIndexMeta.megaIndexNodeId,
     });
 
     if (commitErr) {
       // Best-effort cleanup of uploaded zip if DB insert fails
-      await cleanupCommitArtifacts(supabase, repoId, commitHash, 0);
+      if (megaCommitFolderId) {
+        await deleteMegaNode(megaCommitFolderId).catch(() => undefined);
+      } else if (driveCommitFolderId) {
+        await deleteFileOrFolder(driveCommitFolderId).catch(() => undefined);
+      } else {
+        await cleanupCommitArtifacts(supabase, repoId, commitHash, 0);
+      }
       return jsonResponse({ error: `Failed to record commit: ${commitErr.message}` }, 500);
     }
 
@@ -1560,9 +2045,28 @@ Deno.serve(async (req: Request) => {
       .eq('id', linkRow.id)
       .then(() => undefined, (e) => console.error('last_used_at update err:', e));
 
+    const modeAStorageLocation =
+      effectiveProvider === 'mega'
+        ? `AP-Cloud/repos/${repoId}/commits/${commitHash}`
+        : effectiveProvider === 'google_drive'
+          ? `AP-Cloud Storage/repos/${repoId}/commits/${commitHash}`
+          : `repo-storage/${repoId}/${commitHash}`;
+
     return jsonResponse(
       {
         success: true,
+        storage_provider: effectiveProvider,
+        storage_location: modeAStorageLocation,
+        ...(megaCommitFolderId ? { mega_folder_id: megaCommitFolderId } : {}),
+        ...(megaArchiveNodeId ? { mega_archive_node_id: megaArchiveNodeId } : {}),
+        ...(singleIndexMeta.megaIndexNodeId
+          ? { mega_index_node_id: singleIndexMeta.megaIndexNodeId }
+          : {}),
+        ...(driveCommitFolderId ? { drive_folder_id: driveCommitFolderId } : {}),
+        ...(driveArchiveFileId ? { drive_archive_file_id: driveArchiveFileId } : {}),
+        ...(singleIndexMeta.driveIndexFileId
+          ? { drive_index_file_id: singleIndexMeta.driveIndexFileId }
+          : {}),
         repository_id: repoId,
         repository_name: repo.name,
         commit: commitRow,
@@ -1576,6 +2080,7 @@ Deno.serve(async (req: Request) => {
         'X-AP-Upload-Status': 'committed',
         'X-AP-Commit-Hash': commitHash,
         'X-AP-Storage-Mode': 'direct',
+        'X-AP-Storage-Provider': effectiveProvider,
         'X-AP-Archive-Size': String(zipBytes.byteLength),
         'X-AP-Chunk-Count': '1',
         'X-AP-File-Count': String(singleIndexMeta.summary.total_files),

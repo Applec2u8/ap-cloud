@@ -7,11 +7,14 @@
 // request is rejected with 400 Bad Request.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { downloadFileStream } from '../_shared/gdrive.ts';
+import { downloadMegaStream } from '../_shared/mega.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, OPTIONS',
-  'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type',
+  'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type, Range',
+  'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, Content-Disposition',
 };
 
 interface ReleaseRow {
@@ -23,6 +26,9 @@ interface ReleaseRow {
   public_url: string;
   release_notes: string | null;
   is_latest: boolean | null;
+  storage_provider?: string | null;
+  drive_file_id?: string | null;
+  mega_node_id?: string | null;
   created_at: string;
 }
 
@@ -140,7 +146,7 @@ Deno.serve(async (req: Request) => {
     // ── Mode B: Fetch target release (by release_id, version, or is_latest) ──
     let query = supabase
       .from('releases')
-      .select('id, app_name, version, filename, size, public_url, release_notes, is_latest, created_at')
+      .select('id, app_name, version, filename, size, public_url, release_notes, is_latest, storage_provider, drive_file_id, mega_node_id, created_at')
       .eq('repository_id', repoId)
       .eq('is_public', true);
 
@@ -177,7 +183,7 @@ Deno.serve(async (req: Request) => {
     const action = url.searchParams.get('action');
     const ip = req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || 'unknown';
 
-    // ── Mode C: Download redirect (?action=download) ─────────────────────────
+    // ── Mode C: Download (?action=download: stream Google Drive or 302 Supabase URL) ──
     if (action === 'download') {
       try {
         const { error: logError } = await supabase.from('download_logs').insert({
@@ -191,6 +197,50 @@ Deno.serve(async (req: Request) => {
         if (logError) console.error('Error logging binary download:', logError);
       } catch (logErr) {
         console.error('Error in binary logging block:', logErr);
+      }
+
+      if (releaseRow.storage_provider === 'mega' && releaseRow.mega_node_id) {
+        const streamRes = await downloadMegaStream(
+          releaseRow.mega_node_id,
+          req.headers.get('range'),
+        );
+        const safeFilename = (releaseRow.filename || `release-${releaseRow.version}`).replace(/"/g, '');
+        const headers: Record<string, string> = {
+          ...corsHeaders,
+          'Content-Type': 'application/octet-stream',
+          'Content-Disposition': `attachment; filename="${safeFilename}"`,
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'no-store',
+        };
+        if (streamRes.contentLength !== null) {
+          headers['Content-Length'] = String(streamRes.contentLength);
+        }
+        if (streamRes.contentRange) {
+          headers['Content-Range'] = streamRes.contentRange;
+        }
+        return new Response(streamRes.stream, { status: streamRes.status, headers });
+      }
+
+      if (releaseRow.storage_provider === 'google_drive' && releaseRow.drive_file_id) {
+        const streamRes = await downloadFileStream(
+          releaseRow.drive_file_id,
+          req.headers.get('range'),
+        );
+        const safeFilename = (releaseRow.filename || `release-${releaseRow.version}`).replace(/"/g, '');
+        const headers: Record<string, string> = {
+          ...corsHeaders,
+          'Content-Type': streamRes.contentType,
+          'Content-Disposition': `attachment; filename="${safeFilename}"`,
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'no-store',
+        };
+        if (streamRes.contentLength !== null) {
+          headers['Content-Length'] = String(streamRes.contentLength);
+        }
+        if (streamRes.contentRange) {
+          headers['Content-Range'] = streamRes.contentRange;
+        }
+        return new Response(streamRes.stream, { status: streamRes.status, headers });
       }
 
       return new Response(null, {

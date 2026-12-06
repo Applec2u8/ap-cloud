@@ -19,6 +19,9 @@ export function getEffectiveVisibility(path: string, visibilityMap: VisibilityMa
   return true;
 }
 
+const visibilityCache = new Map<string, VisibilityMap>();
+const inFlightVisibility = new Map<string, Promise<VisibilityMap>>();
+
 /**
  * Loads and manages per-file/folder public/private visibility for a repository.
  *
@@ -29,30 +32,54 @@ export function getEffectiveVisibility(path: string, visibilityMap: VisibilityMa
  *   regardless of its own setting.
  */
 export function useFileVisibility(repoId: string | undefined) {
-  const [visibilityMap, setVisibilityMap] = useState<VisibilityMap>({});
+  const [visibilityMap, setVisibilityMap] = useState<VisibilityMap>(() =>
+    repoId ? (visibilityCache.get(repoId) ?? {}) : {},
+  );
   const [loading, setLoading] = useState(false);
   const pendingRef = useRef<Map<string, boolean>>(new Map());
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Load all visibility rows for this repo
-  const loadVisibility = useCallback(async () => {
+  // Load all visibility rows for this repo (with session cache & in-flight dedup)
+  const loadVisibility = useCallback(async (forceRefresh = false) => {
     if (!repoId) return;
-    setLoading(true);
-    const { data } = await supabase
-      .from('file_visibility')
-      .select('path, is_public')
-      .eq('repo_id', repoId);
-
-    const map: VisibilityMap = {};
-    for (const row of data ?? []) {
-      map[row.path] = row.is_public;
+    if (!forceRefresh) {
+      const cached = visibilityCache.get(repoId);
+      if (cached) {
+        setVisibilityMap(cached);
+        return;
+      }
     }
-    setVisibilityMap(map);
-    setLoading(false);
+
+    setLoading(true);
+    try {
+      let pending = !forceRefresh ? inFlightVisibility.get(repoId) : undefined;
+      if (!pending) {
+        pending = (async () => {
+          const { data } = await supabase
+            .from('file_visibility')
+            .select('path, is_public')
+            .eq('repo_id', repoId);
+
+          const map: VisibilityMap = {};
+          for (const row of data ?? []) {
+            map[row.path] = row.is_public;
+          }
+          visibilityCache.set(repoId, map);
+          return map;
+        })();
+        inFlightVisibility.set(repoId, pending);
+      }
+
+      const map = await pending;
+      setVisibilityMap(map);
+    } finally {
+      inFlightVisibility.delete(repoId);
+      setLoading(false);
+    }
   }, [repoId]);
 
   useEffect(() => {
-    loadVisibility();
+    void loadVisibility();
   }, [loadVisibility]);
 
   /**
@@ -62,8 +89,12 @@ export function useFileVisibility(repoId: string | undefined) {
   const setVisibility = useCallback(async (path: string, isPublic: boolean) => {
     if (!repoId) return;
 
-    // Optimistic UI update
-    setVisibilityMap(prev => ({ ...prev, [path]: isPublic }));
+    // Optimistic UI update (keep module session cache in sync)
+    setVisibilityMap((prev) => {
+      const next = { ...prev, [path]: isPublic };
+      visibilityCache.set(repoId, next);
+      return next;
+    });
 
     // Batch the DB write
     pendingRef.current.set(path, isPublic);

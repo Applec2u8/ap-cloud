@@ -25,7 +25,7 @@ async function fetchWithProgress(
   url: string,
   onProgress?: (loaded: number, total: number) => void,
 ): Promise<Uint8Array> {
-  const res = await fetch(url, { cache: 'no-store' });
+  const res = await fetch(url);
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
@@ -61,66 +61,81 @@ async function fetchWithProgress(
   return merged;
 }
 
+export interface DownloadArchiveOptions {
+  onProgress?: (p: ArchiveProgress) => void;
+  storageMode?: string | null;
+}
+
 /**
  * Downloads a commit archive from `repo-storage`:
- *  1. Tries `<repoId>/<commitHash>/source.zip` via Signed URL streaming (gives real-time MB progress)
- *     with fallback to `supabase.storage.download()`.
- *  2. If `source.zip` is missing (404), checks `<repoId>/<commitHash>/manifest.json`
- *     and downloads the 5 MB chunks in parallel batches of 4.
+ *  1. Unless `storageMode === 'chunked'`, tries `<repoId>/<commitHash>/source.zip`
+ *     via Signed URL streaming with fallback to `supabase.storage.download()`.
+ *  2. Checks `<repoId>/<commitHash>/manifest.json` and downloads 5 MB chunks in parallel batches of 4.
  */
 export async function downloadRepoArchiveBytes(
   repoId: string,
   commitHash: string,
-  onProgress?: (p: ArchiveProgress) => void,
+  onProgressOrOptions?: ((p: ArchiveProgress) => void) | DownloadArchiveOptions,
 ): Promise<Uint8Array> {
+  const onProgress =
+    typeof onProgressOrOptions === 'function'
+      ? onProgressOrOptions
+      : onProgressOrOptions?.onProgress;
+  const storageMode =
+    typeof onProgressOrOptions === 'object' && onProgressOrOptions !== null
+      ? onProgressOrOptions.storageMode
+      : undefined;
+
   const zipPath = `${repoId}/${commitHash}/source.zip`;
   let lastError = 'Unknown error';
 
-  // 1. Try Signed URL streaming for source.zip (fastest + real-time progress + avoids CORS preflight)
-  try {
-    const { data: signedData, error: signErr } = await supabase.storage
-      .from('repo-storage')
-      .createSignedUrl(zipPath, 180);
+  if (storageMode !== 'chunked') {
+    // 1. Try Signed URL streaming for source.zip (fastest + real-time progress + avoids CORS preflight)
+    try {
+      const { data: signedData, error: signErr } = await supabase.storage
+        .from('repo-storage')
+        .createSignedUrl(zipPath, 180);
 
-    if (!signErr && signedData?.signedUrl) {
-      onProgress?.({
-        phase: 'downloading',
-        percent: 5,
-        detail: 'Connecting to storage...',
-      });
-
-      const bytes = await fetchWithProgress(signedData.signedUrl, (loaded, total) => {
-        const pct = total > 0 ? Math.min(95, Math.round((loaded / total) * 95)) : 50;
+      if (!signErr && signedData?.signedUrl) {
         onProgress?.({
           phase: 'downloading',
-          percent: pct,
-          detail:
-            total > 0
-              ? `Downloading archive... ${formatMb(loaded)} / ${formatMb(total)} MB (${pct}%)`
-              : `Downloading archive... ${formatMb(loaded)} MB`,
+          percent: 5,
+          detail: 'Connecting to storage...',
         });
-      });
-      return bytes;
-    }
-    if (signErr) lastError = signErr.message;
-  } catch (err: unknown) {
-    lastError = err instanceof Error ? err.message : String(err);
-  }
 
-  // 2. Fallback: standard authenticated download for source.zip (in case signed URL was blocked)
-  try {
-    onProgress?.({
-      phase: 'downloading',
-      percent: 15,
-      detail: 'Downloading archive...',
-    });
-    const { data, error } = await supabase.storage.from('repo-storage').download(zipPath);
-    if (!error && data) {
-      return new Uint8Array(await data.arrayBuffer());
+        const bytes = await fetchWithProgress(signedData.signedUrl, (loaded, total) => {
+          const pct = total > 0 ? Math.min(95, Math.round((loaded / total) * 95)) : 50;
+          onProgress?.({
+            phase: 'downloading',
+            percent: pct,
+            detail:
+              total > 0
+                ? `Downloading archive... ${formatMb(loaded)} / ${formatMb(total)} MB (${pct}%)`
+                : `Downloading archive... ${formatMb(loaded)} MB`,
+          });
+        });
+        return bytes;
+      }
+      if (signErr) lastError = signErr.message;
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err.message : String(err);
     }
-    if (error) lastError = error.message;
-  } catch (err: unknown) {
-    lastError = err instanceof Error ? err.message : String(err);
+
+    // 2. Fallback: standard authenticated download for source.zip (in case signed URL was blocked)
+    try {
+      onProgress?.({
+        phase: 'downloading',
+        percent: 15,
+        detail: 'Downloading archive...',
+      });
+      const { data, error } = await supabase.storage.from('repo-storage').download(zipPath);
+      if (!error && data) {
+        return new Uint8Array(await data.arrayBuffer());
+      }
+      if (error) lastError = error.message;
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
   }
 
   // 3. Fallback: check for chunked manifest.json (>50 MB archives on Free Plan)

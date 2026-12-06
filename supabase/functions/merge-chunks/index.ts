@@ -1,6 +1,20 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.0';
 import { requireAuth } from '../_shared/auth.ts';
+import {
+  createResumableUploadSession,
+  deleteFileOrFolder,
+  ensureCommitFolder,
+  getDefaultStorageProvider,
+  isGoogleDriveConfigured,
+  uploadChunkToResumableSession,
+} from '../_shared/gdrive.ts';
+import {
+  deleteMegaNode,
+  ensureMegaCommitFolder,
+  isMegaConfigured,
+  uploadStreamToMega,
+} from '../_shared/mega.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -29,6 +43,18 @@ serve(async (req) => {
     const commitHash = typeof body?.commitHash === 'string' ? body.commitHash.trim() : '';
     const totalChunks = Number(body?.totalChunks);
     const totalSize = typeof body?.totalSize === 'number' && body.totalSize > 0 ? body.totalSize : null;
+    const requestedProvider =
+      typeof body?.storageProvider === 'string'
+        ? body.storageProvider.trim().toLowerCase()
+        : typeof body?.storage_provider === 'string'
+          ? body.storage_provider.trim().toLowerCase()
+          : '';
+    const targetProvider =
+      requestedProvider === 'google_drive' || requestedProvider === 'supabase' || requestedProvider === 'mega'
+        ? requestedProvider
+        : (Deno.env.get('STORAGE_DEFAULT_PROVIDER') ?? '').trim().toLowerCase() === 'mega'
+          ? 'mega'
+          : getDefaultStorageProvider();
 
     if (!repoId || !commitHash || !Number.isInteger(totalChunks) || totalChunks <= 0) {
       return jsonResponse(
@@ -77,6 +103,191 @@ serve(async (req) => {
         computed += len;
       }
       if (computed > 0) contentLength = computed;
+    }
+
+    // ── MEGA Hybrid Path: stream chunks directly into MEGA ──
+    if (targetProvider === 'mega' && isMegaConfigured()) {
+      if (!contentLength) {
+        return jsonResponse(
+          { error: 'Unable to determine totalSize for MEGA streaming merge' },
+          400,
+        );
+      }
+
+      const supabase = createClient(supabaseUrl, supabaseServiceKey);
+      const { data: repoRow } = await supabase
+        .from('repositories')
+        .select('mega_folder_id')
+        .eq('id', repoId)
+        .maybeSingle();
+
+      const { repoFolderId, commitFolderId, commitFolder } = await ensureMegaCommitFolder(
+        repoId,
+        commitHash,
+        repoRow?.mega_folder_id,
+      );
+
+      if (repoRow && !repoRow.mega_folder_id && repoFolderId) {
+        await supabase
+          .from('repositories')
+          .update({ mega_folder_id: repoFolderId })
+          .eq('id', repoId);
+      }
+
+      try {
+        const megaStream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            try {
+              for (let i = 0; i < totalChunks; i++) {
+                const chunkUrl = `${supabaseUrl}/storage/v1/object/${BUCKET}/${repoId}/${commitHash}/chunks/part-${i}`;
+                const res = await fetch(chunkUrl, {
+                  headers: {
+                    Authorization: `Bearer ${supabaseServiceKey}`,
+                    apikey: supabaseServiceKey,
+                  },
+                });
+                if (!res.ok || !res.body) {
+                  const errText = await res.text().catch(() => '');
+                  throw new Error(`Failed to fetch chunk ${i} (${res.status}): ${errText}`);
+                }
+                const reader = res.body.getReader();
+                while (true) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  if (value && value.byteLength > 0) controller.enqueue(value);
+                }
+              }
+              controller.close();
+            } catch (err) {
+              controller.error(err);
+            }
+          },
+        });
+
+        const uploaded = await uploadStreamToMega({
+          name: 'source.zip',
+          targetFolder: commitFolder,
+          stream: megaStream,
+          sizeBytes: contentLength,
+        });
+
+        const chunkPaths = Array.from(
+          { length: totalChunks },
+          (_, i) => `${repoId}/${commitHash}/chunks/part-${i}`,
+        );
+        for (let i = 0; i < chunkPaths.length; i += 50) {
+          await supabase.storage.from(BUCKET).remove(chunkPaths.slice(i, i + 50));
+        }
+
+        return jsonResponse({
+          success: true,
+          storage_provider: 'mega',
+          mega_folder_id: commitFolderId,
+          mega_archive_node_id: uploaded.nodeId,
+          commitHash,
+          totalSize: contentLength,
+        });
+      } catch (megaErr) {
+        if (commitFolderId) {
+          await deleteMegaNode(commitFolderId).catch(() => undefined);
+        }
+        throw megaErr;
+      }
+    }
+
+    // ── Google Drive Hybrid Path: stream chunks directly into Drive Resumable Session ──
+    if (targetProvider === 'google_drive' && isGoogleDriveConfigured()) {
+      if (!contentLength) {
+        return jsonResponse(
+          { error: 'Unable to determine totalSize for Google Drive resumable merge' },
+          400,
+        );
+      }
+
+      const supabase = createClient(supabaseUrl, supabaseServiceKey);
+      const { data: repoRow } = await supabase
+        .from('repositories')
+        .select('drive_folder_id')
+        .eq('id', repoId)
+        .maybeSingle();
+
+      const { repoFolderId, commitFolderId } = await ensureCommitFolder(
+        repoId,
+        commitHash,
+        repoRow?.drive_folder_id,
+      );
+
+      if (repoRow && !repoRow.drive_folder_id) {
+        await supabase
+          .from('repositories')
+          .update({ drive_folder_id: repoFolderId })
+          .eq('id', repoId);
+      }
+
+      try {
+        const sessionUrl = await createResumableUploadSession({
+          name: 'source.zip',
+          parentId: commitFolderId,
+          mimeType: 'application/zip',
+          totalSizeBytes: contentLength,
+        });
+
+        let offset = 0;
+        let uploadedFileId: string | null = null;
+        for (let i = 0; i < totalChunks; i++) {
+          const chunkUrl = `${supabaseUrl}/storage/v1/object/${BUCKET}/${repoId}/${commitHash}/chunks/part-${i}`;
+          const res = await fetch(chunkUrl, {
+            headers: {
+              Authorization: `Bearer ${supabaseServiceKey}`,
+              apikey: supabaseServiceKey,
+            },
+          });
+          if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            throw new Error(`Failed to fetch chunk ${i} (${res.status}): ${errText}`);
+          }
+          const chunkBytes = new Uint8Array(await res.arrayBuffer());
+          const startByte = offset;
+          const endByte = offset + chunkBytes.byteLength - 1;
+          offset += chunkBytes.byteLength;
+
+          const putRes = await uploadChunkToResumableSession({
+            sessionUrl,
+            chunk: chunkBytes,
+            startByte,
+            endByteInclusive: endByte,
+            totalSizeBytes: contentLength,
+            mimeType: 'application/zip',
+          });
+          if (putRes.completed && putRes.file?.id) {
+            uploadedFileId = putRes.file.id;
+          }
+        }
+
+        if (!uploadedFileId) {
+          throw new Error('Google Drive resumable merge did not return a file ID');
+        }
+
+        const chunkPaths = Array.from(
+          { length: totalChunks },
+          (_, i) => `${repoId}/${commitHash}/chunks/part-${i}`,
+        );
+        for (let i = 0; i < chunkPaths.length; i += 50) {
+          await supabase.storage.from(BUCKET).remove(chunkPaths.slice(i, i + 50));
+        }
+
+        return jsonResponse({
+          success: true,
+          storage_provider: 'google_drive',
+          drive_folder_id: commitFolderId,
+          drive_archive_file_id: uploadedFileId,
+          commitHash,
+          totalSize: contentLength,
+        });
+      } catch (driveErr) {
+        await deleteFileOrFolder(commitFolderId).catch(() => undefined);
+        throw driveErr;
+      }
     }
 
     // Fast path: if total archive size exceeds Supabase Storage single-object limit (50 MB),

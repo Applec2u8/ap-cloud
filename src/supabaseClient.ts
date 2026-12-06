@@ -14,6 +14,8 @@ export interface Repository {
   visibility: 'public' | 'private';
   default_branch: string;
   repo_type: RepoType;
+  drive_folder_id?: string | null;
+  mega_folder_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -28,6 +30,9 @@ export interface Release {
   release_notes: string | null;
   is_public: boolean;
   is_latest: boolean;
+  storage_provider?: 'supabase' | 'google_drive' | 'mega' | null;
+  drive_file_id?: string | null;
+  mega_node_id?: string | null;
   created_at: string;
   /** FK to repositories.id — null for legacy releases not bound to a repo */
   repository_id: string | null;
@@ -39,6 +44,8 @@ export interface LinkAlias {
   slug: string;
   target_url: string;
   description: string | null;
+  drive_file_id?: string | null;
+  mega_node_id?: string | null;
   created_at: string;
   updated_at: string;
 }

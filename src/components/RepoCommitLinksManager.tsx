@@ -3,9 +3,14 @@ import { supabase, supabaseUrl } from '../supabaseClient';
 import type { RepoCommitLink, RepoCommitLinkType } from '../supabaseClient';
 import { cn } from '@/lib/utils';
 import {
+  fetchStorageRoutingFromDb,
+  resolveUploadProvider,
+  type StorageProvider,
+} from '../lib/storageRouting';
+import {
   GitCommit, Download, Upload, Copy, Check, RefreshCw, Trash2,
   Plus, Loader2, ShieldAlert, AlertTriangle, CheckCircle2,
-  ExternalLink, Eye, EyeOff, Terminal, ChevronDown, Lock,
+  ExternalLink, Eye, EyeOff, Terminal, ChevronDown, Lock, Cloud,
 } from 'lucide-react';
 
 interface Props {
@@ -60,6 +65,25 @@ interface LatestCommitInfo {
   commit_hash: string;
   message: string;
   created_at: string;
+  storage_provider?: StorageProvider | null;
+  drive_folder_id?: string | null;
+  mega_folder_id?: string | null;
+}
+
+function formatProviderLabel(provider?: StorageProvider | null): string {
+  if (provider === 'mega') return 'MEGA';
+  if (provider === 'google_drive') return 'Google Drive';
+  return 'Supabase Storage';
+}
+
+function providerBadgeClass(provider?: StorageProvider | null): string {
+  if (provider === 'mega') {
+    return 'border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400';
+  }
+  if (provider === 'google_drive') {
+    return 'border-blue-500/30 bg-blue-500/10 text-blue-600 dark:text-blue-400';
+  }
+  return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400';
 }
 
 const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) => {
@@ -78,6 +102,31 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
   const [showUsage, setShowUsage] = useState(false);
   const [showHeadersRef, setShowHeadersRef] = useState(false);
   const [alert, setAlert] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
+  const [uploadRouting, setUploadRouting] = useState<{
+    sourceZip: StorageProvider;
+    chunkMainFresh: StorageProvider;
+  }>(() => ({
+    sourceZip: resolveUploadProvider('source_zip'),
+    chunkMainFresh: resolveUploadProvider('chunk_main_fresh'),
+  }));
+
+  useEffect(() => {
+    const syncRouting = () => {
+      setUploadRouting({
+        sourceZip: resolveUploadProvider('source_zip'),
+        chunkMainFresh: resolveUploadProvider('chunk_main_fresh'),
+      });
+    };
+    void fetchStorageRoutingFromDb().then((dbCfg) => {
+      if (dbCfg) syncRouting();
+    });
+    window.addEventListener('storage', syncRouting);
+    window.addEventListener('focus', syncRouting);
+    return () => {
+      window.removeEventListener('storage', syncRouting);
+      window.removeEventListener('focus', syncRouting);
+    };
+  }, []);
 
   const showAlert = (type: 'success' | 'error', msg: string) => {
     setAlert({ type, msg });
@@ -87,7 +136,7 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
   const fetchLatestCommit = useCallback(async () => {
     const { data: commitData } = await supabase
       .from('commits')
-      .select('commit_hash, message, created_at')
+      .select('commit_hash, message, created_at, storage_provider, drive_folder_id, mega_folder_id')
       .eq('repo_id', repoId)
       .order('created_at', { ascending: false })
       .limit(1)
@@ -232,12 +281,14 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
     ? `${supabaseUrl}/functions/v1/repo-commit-upload?repo_id=${repoId}&token=${uploadLink.token}`
     : '';
 
+  const activeUploadProvider = uploadRouting.sourceZip;
+
   const curlExample = uploadUrl
-    ? `curl -X POST "${uploadUrl}" \\\n  -F "file=@./project.zip" \\\n  -F "message=Background sync from app"`
+    ? `curl -X POST "${uploadUrl}" \\\n  -H "x-storage-provider: ${activeUploadProvider}" \\\n  -F "file=@./project.zip" \\\n  -F "message=Background sync from app"`
     : '';
 
   const jsonExample = uploadUrl
-    ? `curl -X POST "${uploadUrl}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"message":"Auto commit","files":[{"path":"README.md","content":"# Updated"}]}'`
+    ? `curl -X POST "${uploadUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "x-storage-provider: ${activeUploadProvider}" \\\n  -d '{"message":"Auto commit","files":[{"path":"README.md","content":"# Updated"}]}'`
     : '';
 
   const chunkedExample = uploadUrl
@@ -298,8 +349,7 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
                   </div>
                   <p className="text-xs text-muted-foreground mt-0.5">
                     Streams the latest commit (or <code className="font-mono">&amp;commit=&lt;hash&gt;</code>)
-                    as a <code className="font-mono">.zip</code> while strictly excluding Private
-                    files and folders.
+                    as a <code className="font-mono">.zip</code> from its Hybrid Storage provider (MEGA, Google Drive, or Supabase) while strictly excluding Private files and folders.
                   </p>
                 </div>
               </div>
@@ -397,6 +447,23 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
                     <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-1.5 py-0.5 rounded shrink-0">
                       {latestCommit.commit_hash.slice(0, 7)}
                     </span>
+                    {isAdmin && (
+                      <span
+                        title={
+                          latestCommit.storage_provider === 'mega'
+                            ? `MEGA: AP-Cloud/repos/${repoId}/commits/${latestCommit.commit_hash}`
+                            : latestCommit.storage_provider === 'google_drive'
+                              ? `Google Drive: AP-Cloud Storage/repos/${repoId}/commits/${latestCommit.commit_hash}`
+                              : `Supabase Storage: repo-storage/${repoId}/${latestCommit.commit_hash}`
+                        }
+                        className={cn(
+                          'text-[10px] font-semibold px-1.5 py-0.5 rounded border shrink-0',
+                          providerBadgeClass(latestCommit.storage_provider),
+                        )}
+                      >
+                        {formatProviderLabel(latestCommit.storage_provider)}
+                      </span>
+                    )}
                     <span
                       className="text-xs font-medium text-foreground truncate"
                       title={latestCommit.message}
@@ -554,8 +621,7 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
                   </div>
                   <p className="text-xs text-muted-foreground mt-0.5">
                     Background upload endpoint for external apps or scripts to push a{' '}
-                    <code className="font-mono">.zip</code>, multipart files, or JSON and create a
-                    new commit automatically.
+                    <code className="font-mono">.zip</code>, multipart files, or JSON into Hybrid Storage (MEGA / Google Drive / Supabase) and create a new commit automatically.
                   </p>
                 </div>
               </div>
@@ -629,6 +695,37 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
                   </button>
                 )}
               </div>
+            </div>
+
+            {/* Current Upload Destination indicator (synced with Database tab settings) */}
+            <div className="border-t border-border/40 bg-muted/10 px-4 py-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <Cloud className="h-3.5 w-3.5 text-purple-500 shrink-0" />
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  ปลายทางอัปโหลดปัจจุบัน:
+                </span>
+                <span
+                  className={cn(
+                    'text-[10px] font-semibold px-2 py-0.5 rounded-full border',
+                    providerBadgeClass(uploadRouting.sourceZip),
+                  )}
+                >
+                  {formatProviderLabel(uploadRouting.sourceZip)}
+                </span>
+                {uploadRouting.chunkMainFresh !== uploadRouting.sourceZip && (
+                  <span className="text-[10px] text-muted-foreground">
+                    (chunk/main/fresh:{' '}
+                    <strong className="text-foreground">
+                      {formatProviderLabel(uploadRouting.chunkMainFresh)}
+                    </strong>
+                    )
+                  </span>
+                )}
+              </div>
+              <span className="text-[10px] text-muted-foreground">
+                override ด้วย header <code className="font-mono">x-storage-provider</code> หรือ{' '}
+                <code className="font-mono">&amp;storage_provider=</code>
+              </span>
             </div>
 
             {uploadLink && (
@@ -789,8 +886,8 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
                     </p>
                     <div className="rounded-md border border-border/50 bg-[#0d1117] p-2.5 font-mono text-[10px] text-slate-300 space-y-0.5 overflow-x-auto">
                       <div>x-upload-token: &lt;apul_...&gt; | Authorization: Bearer &lt;apul_...&gt; | x-commit-message: &lt;ascii&gt; | x-commit-hash: &lt;7-40 hex&gt;</div>
+                      <div>x-storage-provider: mega | google_drive | supabase (or ?storage_provider=...) · x-parent-commit: &lt;hash&gt; · x-upload-mode: incremental | full</div>
                       <div>x-action: chunk | finalize | abort · x-chunk-index: 0..N-1 · x-total-chunks: N · x-total-size: bytes</div>
-                      <div>x-parent-commit: &lt;hash&gt; (optional parent for File Index diff) · x-upload-mode: incremental | full</div>
                     </div>
                   </div>
 

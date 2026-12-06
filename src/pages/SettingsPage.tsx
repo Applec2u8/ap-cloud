@@ -12,6 +12,8 @@ import {
 } from 'lucide-react';
 import { useAdmin } from '../hooks/useAdmin';
 import { removeStoragePrefix, deleteReleaseStorageSafely } from '../lib/storageCleanup';
+import { deleteDriveFiles } from '../lib/gdriveClient';
+import { deleteMegaNodes } from '../lib/megaClient';
 import { cn } from '@/lib/utils';
 
 const SettingsPage: React.FC = () => {
@@ -124,7 +126,7 @@ const SettingsPage: React.FC = () => {
       // 1. Delete all releases files belonging to this repo from `updates` bucket
       const { data: repoReleases } = await supabase
         .from('releases')
-        .select('id, repository_id, version, filename, public_url')
+        .select('id, repository_id, version, filename, public_url, storage_provider, drive_file_id, mega_node_id')
         .eq('repository_id', repoInfo.id);
       if (repoReleases && repoReleases.length > 0) {
         const { data: allReleases } = await supabase
@@ -134,12 +136,24 @@ const SettingsPage: React.FC = () => {
           (r) => r.repository_id !== repoInfo.id,
         );
         for (const rel of repoReleases) {
-          await deleteReleaseStorageSafely(rel, otherReleases);
+          if (rel.storage_provider === 'mega' && rel.mega_node_id) {
+            await deleteMegaNodes([rel.mega_node_id]).catch(() => undefined);
+          } else if (rel.storage_provider === 'google_drive' && rel.drive_file_id) {
+            await deleteDriveFiles([rel.drive_file_id]).catch(() => undefined);
+          } else {
+            await deleteReleaseStorageSafely(rel, otherReleases);
+          }
         }
       }
 
-      // 2. Recursively delete all storage objects for this repo (commit folders, chunks, source.zip, file-index.json, etc.)
+      // 2. Recursively delete all storage objects for this repo (Supabase repo-storage, Google Drive, MEGA)
       await removeStoragePrefix('repo-storage', repoInfo.id);
+      if (repoInfo.drive_folder_id) {
+        await deleteDriveFiles([repoInfo.drive_folder_id]).catch(() => undefined);
+      }
+      if (repoInfo.mega_folder_id) {
+        await deleteMegaNodes([repoInfo.mega_folder_id]).catch(() => undefined);
+      }
       // 3. Delete DB record (cascades to commits & releases)
       const { error } = await supabase.from('repositories').delete().eq('id', repoInfo.id);
       if (error) throw error;

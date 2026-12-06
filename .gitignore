@@ -22,3 +22,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Google Service Account keys (do not commit)
+sql_setup/*.json
+sql_setup/gen-lang-client-*.json

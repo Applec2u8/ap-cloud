@@ -1,6 +1,8 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.0';
 import { requireAuth } from '../_shared/auth.ts';
+import { deleteFileOrFolder, isGoogleDriveConfigured } from '../_shared/gdrive.ts';
+import { deleteMegaNode, isMegaConfigured } from '../_shared/mega.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -17,7 +19,21 @@ serve(async (req) => {
   if (errorResponse) return errorResponse;
 
   try {
-    const { repoId, commitHash } = await req.json();
+    const body = await req.json();
+    const repoId = typeof body?.repoId === 'string' ? body.repoId.trim() : '';
+    const commitHash = typeof body?.commitHash === 'string' ? body.commitHash.trim() : '';
+    const explicitDriveFolderId =
+      typeof body?.driveFolderId === 'string'
+        ? body.driveFolderId.trim()
+        : typeof body?.drive_folder_id === 'string'
+          ? body.drive_folder_id.trim()
+          : '';
+    const explicitMegaFolderId =
+      typeof body?.megaFolderId === 'string'
+        ? body.megaFolderId.trim()
+        : typeof body?.mega_folder_id === 'string'
+          ? body.mega_folder_id.trim()
+          : '';
 
     if (!repoId || !commitHash) {
       return new Response(JSON.stringify({ error: 'Missing repoId or commitHash' }), {
@@ -61,9 +77,48 @@ serve(async (req) => {
       }
     }
 
-    return new Response(JSON.stringify({ success: true, removedCount: filesToRemove.length }), {
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-    });
+    let driveCleaned = false;
+    if (isGoogleDriveConfigured()) {
+      let targetDriveFolderId = explicitDriveFolderId;
+      if (!targetDriveFolderId) {
+        const { data: commitRow } = await supabase
+          .from('commits')
+          .select('drive_folder_id')
+          .eq('repo_id', repoId)
+          .eq('commit_hash', commitHash)
+          .maybeSingle();
+        targetDriveFolderId = commitRow?.drive_folder_id ?? '';
+      }
+      if (targetDriveFolderId) {
+        await deleteFileOrFolder(targetDriveFolderId);
+        driveCleaned = true;
+      }
+    }
+
+    let megaCleaned = false;
+    if (isMegaConfigured()) {
+      let targetMegaFolderId = explicitMegaFolderId;
+      if (!targetMegaFolderId) {
+        const { data: commitRow } = await supabase
+          .from('commits')
+          .select('mega_folder_id')
+          .eq('repo_id', repoId)
+          .eq('commit_hash', commitHash)
+          .maybeSingle();
+        targetMegaFolderId = commitRow?.mega_folder_id ?? '';
+      }
+      if (targetMegaFolderId) {
+        await deleteMegaNode(targetMegaFolderId);
+        megaCleaned = true;
+      }
+    }
+
+    return new Response(
+      JSON.stringify({ success: true, removedCount: filesToRemove.length, driveCleaned, megaCleaned }),
+      {
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      },
+    );
   } catch (err: any) {
     return new Response(JSON.stringify({ error: err.message }), {
       status: 500,

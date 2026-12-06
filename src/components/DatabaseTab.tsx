@@ -8,8 +8,19 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Separator } from '@/components/ui/separator';
 import {
   Database, HardDrive, Trash2, RefreshCw, AlertTriangle,
-  CheckCircle2, ShieldCheck, Info, FolderGit2, Layers, ChevronDown,
+  CheckCircle2, ShieldCheck, Info, FolderGit2, Layers, ChevronDown, Cloud,
 } from 'lucide-react';
+import {
+  fetchStorageRoutingFromDb,
+  getStorageRoutingConfig,
+  saveStorageRoutingConfig,
+  resolveUploadProvider,
+  type StorageProvider,
+  type StorageOverrideMode,
+  type StorageRoutingConfig,
+} from '../lib/storageRouting';
+import { fetchDriveStatus, type DriveStatusResult } from '../lib/gdriveClient';
+import { fetchMegaStatus, type MegaStatusResult } from '../lib/megaClient';
 import {
   scanAllBucketOrphans,
   removeStoragePaths,
@@ -26,8 +37,12 @@ import {
 interface DbOverviewStats {
   repositoriesCount: number;
   commitsCount: number;
+  commitsDriveCount: number;
+  commitsMegaCount: number;
   commitsBytes: number;
   releasesCount: number;
+  releasesDriveCount: number;
+  releasesMegaCount: number;
   releasesBytes: number;
   linksCount: number;
   visibilityRulesCount: number;
@@ -37,8 +52,12 @@ interface DbOverviewStats {
 const INITIAL_DB_STATS: DbOverviewStats = {
   repositoriesCount: 0,
   commitsCount: 0,
+  commitsDriveCount: 0,
+  commitsMegaCount: 0,
   commitsBytes: 0,
   releasesCount: 0,
+  releasesDriveCount: 0,
+  releasesMegaCount: 0,
   releasesBytes: 0,
   linksCount: 0,
   visibilityRulesCount: 0,
@@ -91,6 +110,16 @@ const DatabaseTab: React.FC = () => {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [alert, setAlert] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
+  const [routingConfig, setRoutingConfig] = useState<StorageRoutingConfig>(() =>
+    getStorageRoutingConfig(),
+  );
+  const [driveStatus, setDriveStatus] = useState<DriveStatusResult | null>(null);
+  const [megaStatus, setMegaStatus] = useState<MegaStatusResult | null>(null);
+
+  const updateRouting = (patch: Partial<StorageRoutingConfig>) => {
+    const updated = saveStorageRoutingConfig(patch);
+    setRoutingConfig(updated);
+  };
   const scanSeqRef = useRef(0);
 
   const showAlert = (type: 'success' | 'error', msg: string) => {
@@ -117,26 +146,39 @@ const DatabaseTab: React.FC = () => {
       visCountRes,
       tokensCountRes,
       cacheRes,
+      driveStatusRes,
+      megaStatusRes,
+      dbRoutingRes,
     ] = await Promise.all([
       supabase.from('repositories').select('id, name'),
-      supabase.from('commits').select('repo_id, commit_hash, archive_size'),
-      supabase.from('releases').select('id, repository_id, version, filename, public_url, size'),
+      supabase.from('commits').select('repo_id, commit_hash, archive_size, storage_provider'),
+      supabase.from('releases').select('id, repository_id, version, filename, public_url, size, storage_provider'),
       supabase.from('link_aliases').select('repository_id, slug, target_url'),
       supabase.from('repo_commit_links').select('*', { count: 'exact', head: true }),
       supabase.from('file_visibility').select('*', { count: 'exact', head: true }),
       supabase.from('device_tokens').select('*', { count: 'exact', head: true }),
       inspectBrowserCache(),
+      fetchDriveStatus(),
+      fetchMegaStatus(),
+      fetchStorageRoutingFromDb(),
     ]);
 
     if (scanSeqRef.current !== seq) return;
+    setDriveStatus(driveStatusRes);
+    setMegaStatus(megaStatusRes);
+    if (dbRoutingRes) setRoutingConfig(dbRoutingRes);
 
     const repoRows = (reposRes.data ?? []) as { id: string; name: string }[];
     const commitRows = (commitsRes.data ?? []) as {
       repo_id: string;
       commit_hash: string;
       archive_size: number | null;
+      storage_provider?: string | null;
     }[];
-    const releaseRows = (releasesRes.data ?? []) as (ReleaseStorageRef & { size: number | null })[];
+    const releaseRows = (releasesRes.data ?? []) as (ReleaseStorageRef & {
+      size: number | null;
+      storage_provider?: string | null;
+    })[];
     const aliasRows = (aliasesRes.data ?? []) as {
       repository_id?: string | null;
       slug?: string | null;
@@ -145,12 +187,20 @@ const DatabaseTab: React.FC = () => {
 
     const commitsBytes = commitRows.reduce((s, c) => s + toSafeNum(c.archive_size), 0);
     const releasesBytes = releaseRows.reduce((s, r) => s + toSafeNum(r.size), 0);
+    const commitsDriveCount = commitRows.filter((c) => c.storage_provider === 'google_drive').length;
+    const commitsMegaCount = commitRows.filter((c) => c.storage_provider === 'mega').length;
+    const releasesDriveCount = releaseRows.filter((r) => r.storage_provider === 'google_drive').length;
+    const releasesMegaCount = releaseRows.filter((r) => r.storage_provider === 'mega').length;
 
     setDbStats({
       repositoriesCount: repoRows.length,
       commitsCount: commitRows.length,
+      commitsDriveCount,
+      commitsMegaCount,
       commitsBytes,
       releasesCount: releaseRows.length,
+      releasesDriveCount,
+      releasesMegaCount,
       releasesBytes,
       linksCount: linksCountRes.count ?? 0,
       visibilityRulesCount: visCountRes.count ?? 0,
@@ -341,11 +391,35 @@ const DatabaseTab: React.FC = () => {
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground space-y-1">
             <div className="flex items-center justify-between">
-              <span>Repositories ({dbStats.repositoriesCount}) · Commits ({dbStats.commitsCount})</span>
+              <span>
+                Repositories ({dbStats.repositoriesCount}) · Commits ({dbStats.commitsCount})
+                {dbStats.commitsDriveCount > 0 && (
+                  <span className="ml-1 text-[10px] text-blue-500">
+                    (Drive: {dbStats.commitsDriveCount})
+                  </span>
+                )}
+                {dbStats.commitsMegaCount > 0 && (
+                  <span className="ml-1 text-[10px] text-red-500">
+                    (MEGA: {dbStats.commitsMegaCount})
+                  </span>
+                )}
+              </span>
               <span className="font-mono text-foreground">{formatMb(dbStats.commitsBytes)}</span>
             </div>
             <div className="flex items-center justify-between">
-              <span>Releases ({dbStats.releasesCount})</span>
+              <span>
+                Releases ({dbStats.releasesCount})
+                {dbStats.releasesDriveCount > 0 && (
+                  <span className="ml-1 text-[10px] text-blue-500">
+                    (Drive: {dbStats.releasesDriveCount})
+                  </span>
+                )}
+                {dbStats.releasesMegaCount > 0 && (
+                  <span className="ml-1 text-[10px] text-red-500">
+                    (MEGA: {dbStats.releasesMegaCount})
+                  </span>
+                )}
+              </span>
               <span className="font-mono text-foreground">{formatMb(dbStats.releasesBytes)}</span>
             </div>
           </CardContent>
@@ -415,6 +489,226 @@ const DatabaseTab: React.FC = () => {
           </CardContent>
         </Card>
       </div>
+
+      {/* ── Hybrid Storage Destination Controls (4 Options) ───────────────────── */}
+      <Card>
+        <CardHeader className="pb-3">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <CardTitle className="flex items-center gap-2 text-[13px] sm:text-base leading-snug">
+                <Cloud className="h-4 w-4 shrink-0 text-blue-500" />
+                <span>Upload Storage Destination (MEGA / Google Drive / Supabase)</span>
+              </CardTitle>
+              <CardDescription className="mt-0.5 text-[11px] sm:text-xs">
+                กำหนดปลายทางสำหรับการอัปโหลดใหม่ตั้งแต่นี้ไป (สลับไปมาได้ตลอด โดยไม่กระทบ Commit หรือ Release เก่า)
+              </CardDescription>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <Badge
+                variant={megaStatus?.mega_configured ? 'green' : 'amber'}
+                className="w-fit whitespace-nowrap text-[11px]"
+              >
+                {megaStatus === null
+                  ? 'Checking MEGA...'
+                  : megaStatus.mega_configured
+                    ? 'MEGA Connected'
+                    : 'MEGA Secrets Not Configured'}
+              </Badge>
+              <Badge
+                variant="outline"
+                title="Google Drive ยังไม่เปิดใช้งานอย่างเป็นทางการ"
+                className="w-fit whitespace-nowrap border-border/50 bg-muted/40 text-[11px] text-muted-foreground opacity-60"
+              >
+                {driveStatus === null
+                  ? 'Google Drive (เร็วๆ นี้)'
+                  : driveStatus.google_drive_configured
+                    ? 'Google Drive (ปิดใช้งานชั่วคราว)'
+                    : 'Google Drive (ยังไม่เปิดใช้งาน)'}
+              </Badge>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+            {(
+              [
+                {
+                  key: 'sourceZip' as const,
+                  title: '1. source.zip (Commit ไฟล์เดี่ยว)',
+                  subtitle: 'การอัปโหลด Commit แบบ ZIP ก้อนเดียว',
+                  effective: resolveUploadProvider('source_zip'),
+                  value: routingConfig.sourceZip,
+                },
+                {
+                  key: 'chunkMainFresh' as const,
+                  title: '2. chunk / main / fresh',
+                  subtitle: 'ชุดไฟล์ Commit แบบแบ่งส่วน, main และ fresh',
+                  effective: resolveUploadProvider('chunk_main_fresh'),
+                  value: routingConfig.chunkMainFresh,
+                },
+                {
+                  key: 'releases' as const,
+                  title: '3. releases (ค่าเริ่มต้น: Supabase)',
+                  subtitle: 'ไฟล์ Release binary สำหรับอัปเดต/ดาวน์โหลด',
+                  effective: resolveUploadProvider('releases'),
+                  value: routingConfig.releases,
+                },
+              ] as const
+            ).map((opt) => {
+              const overridden = routingConfig.overrideMode !== 'per_type';
+              return (
+                <div
+                  key={opt.key}
+                  className="rounded-lg border border-border/60 bg-muted/20 p-3 space-y-2.5"
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-1.5">
+                      <p className="min-w-0 truncate text-[11px] sm:text-xs font-semibold text-foreground">
+                        {opt.title}
+                      </p>
+                      <Badge
+                        variant="outline"
+                        className={`shrink-0 whitespace-nowrap px-1.5 py-0.5 text-[10px] ${
+                          opt.effective === 'mega'
+                            ? 'border-red-500/40 text-red-500'
+                            : opt.effective === 'google_drive'
+                              ? 'border-blue-500/40 text-blue-500'
+                              : 'border-emerald-500/40 text-emerald-500'
+                        }`}
+                      >
+                        ใช้งานจริง:{' '}
+                        {opt.effective === 'mega'
+                          ? 'MEGA'
+                          : opt.effective === 'google_drive'
+                            ? 'Google Drive'
+                            : 'Supabase'}
+                      </Badge>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground mt-0.5">{opt.subtitle}</p>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(['mega', 'supabase', 'google_drive'] as StorageProvider[]).map((provider) => {
+                      const isDriveDisabled = provider === 'google_drive';
+                      const active = !isDriveDisabled && opt.value === provider;
+                      const isDisabled = overridden || isDriveDisabled;
+                      return (
+                        <button
+                          key={provider}
+                          type="button"
+                          disabled={isDisabled}
+                          title={
+                            isDriveDisabled
+                              ? 'Google Drive ยังไม่เปิดใช้งานอย่างเป็นทางการ'
+                              : undefined
+                          }
+                          onClick={() => {
+                            if (!isDriveDisabled) {
+                              updateRouting({ [opt.key]: provider });
+                            }
+                          }}
+                          className={`rounded-md border px-2 py-1.5 text-[11px] font-medium whitespace-nowrap transition ${
+                            isDriveDisabled
+                              ? 'border-border/40 bg-muted/40 text-muted-foreground/60 opacity-45 cursor-not-allowed'
+                              : active
+                                ? provider === 'mega'
+                                  ? 'border-red-500 bg-red-500/15 text-red-600 dark:text-red-400'
+                                  : 'border-emerald-500 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                : 'border-border/60 bg-background text-muted-foreground hover:text-foreground'
+                          } ${!isDriveDisabled && overridden ? 'opacity-50 cursor-not-allowed' : ''}`}
+                        >
+                          {provider === 'mega'
+                            ? 'MEGA'
+                            : provider === 'google_drive'
+                              ? 'Drive'
+                              : 'Supabase'}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Option 4: Override mode ("วันนี้ / ตั้งแต่นี้ไป") */}
+          <div className="rounded-lg border border-blue-500/20 bg-blue-500/5 p-3.5 space-y-2.5">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+              <p className="text-[11px] sm:text-xs font-semibold text-foreground leading-snug">
+                4. โหมดสลับ &quot;วันนี้ / ตั้งแต่นี้ไป&quot; (กำหนดปลายทางสำหรับอัปโหลดใหม่ทั้งหมด)
+              </p>
+              {routingConfig.updatedAt && (
+                <span className="shrink-0 text-[10px] text-muted-foreground">
+                  อัปเดตล่าสุด: {new Date(routingConfig.updatedAt).toLocaleString()}
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              {(
+                [
+                  {
+                    mode: 'per_type' as StorageOverrideMode,
+                    label: 'ยึดตามรายข้อ 1–3',
+                    desc: 'แยกปลายทางตามประเภท (source.zip / chunk / releases)',
+                  },
+                  {
+                    mode: 'all_mega' as StorageOverrideMode,
+                    label: 'ตั้งแต่นี้ไป: MEGA ทั้งหมด',
+                    desc: 'บังคับอัปโหลดใหม่ทุกประเภทเข้าโฟลเดอร์ AP-Cloud บน MEGA',
+                  },
+                  {
+                    mode: 'all_supabase' as StorageOverrideMode,
+                    label: 'ตั้งแต่นี้ไป: Supabase ทั้งหมด',
+                    desc: 'บังคับอัปโหลดใหม่ทุกประเภทเข้า Supabase Buckets',
+                  },
+                  {
+                    mode: 'all_google_drive' as StorageOverrideMode,
+                    label: 'ตั้งแต่นี้ไป: Google Drive ทั้งหมด',
+                    desc: 'บังคับอัปโหลดใหม่ทุกประเภทเข้า AP-Cloud Storage บน Drive',
+                  },
+                ] as const
+              ).map((item) => {
+                const isDriveMode = item.mode === 'all_google_drive';
+                const active = !isDriveMode && routingConfig.overrideMode === item.mode;
+                return (
+                  <button
+                    key={item.mode}
+                    type="button"
+                    disabled={isDriveMode}
+                    title={
+                      isDriveMode ? 'Google Drive ยังไม่เปิดใช้งานอย่างเป็นทางการ' : undefined
+                    }
+                    onClick={() => {
+                      if (!isDriveMode) {
+                        updateRouting({ overrideMode: item.mode });
+                      }
+                    }}
+                    className={`rounded-lg border p-2.5 text-left transition ${
+                      isDriveMode
+                        ? 'border-border/40 bg-muted/30 opacity-45 cursor-not-allowed'
+                        : active
+                          ? 'border-blue-500 bg-blue-500/10 ring-1 ring-blue-500/40'
+                          : 'border-border/60 bg-background/70 hover:bg-muted/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`text-xs font-semibold ${
+                          isDriveMode ? 'text-muted-foreground' : 'text-foreground'
+                        }`}
+                      >
+                        {item.label}
+                      </span>
+                      {active && <CheckCircle2 className="h-3.5 w-3.5 text-blue-500 shrink-0" />}
+                    </div>
+                    <p className="mt-1 text-[11px] text-muted-foreground leading-snug">{item.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </CardContent>
+      </Card>
 
       {/* ── Live Table Counts Strip ─────────────────────────────────────────── */}
       <Card>
