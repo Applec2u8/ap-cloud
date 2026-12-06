@@ -1,4 +1,5 @@
 import { supabase, supabaseUrl } from '../supabaseClient';
+import { createMegaEncryptor, getMegaChunkRanges } from './megaCrypto';
 
 const ANON_KEY = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string;
 
@@ -147,65 +148,149 @@ async function uploadWithXhr(options: {
   throw lastError ?? new Error('MEGA upload failed');
 }
 
-const MEGA_DIRECT_BODY_LIMIT_BYTES = 40 * 1024 * 1024;
-const MEGA_STAGE_PART_BYTES = 25 * 1024 * 1024;
+const MEGA_EDGE_UPLOAD_LIMIT_BYTES = 20 * 1024 * 1024; // <= 20 MB via Edge Function; > 20 MB direct browser -> MEGA
 
-async function uploadStagedToMega(params: {
-  action: 'assemble-commit' | 'assemble-release';
+function uploadChunkDirectToMegaUrl(options: {
+  url: string;
+  data: Uint8Array;
+  onProgress?: (loaded: number, total: number) => void;
+  signal?: AbortSignal;
+}): Promise<string> {
+  const { url, data, onProgress, signal } = options;
+  const blob = new Blob([data as unknown as BlobPart], { type: 'application/octet-stream' });
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url);
+    xhr.timeout = 10 * 60 * 1000;
+
+    const onAbort = () => {
+      xhr.abort();
+      reject(new DOMException('Upload cancelled by user', 'AbortError'));
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable) {
+        onProgress?.(ev.loaded, ev.total);
+      }
+    };
+
+    xhr.onload = () => {
+      signal?.removeEventListener('abort', onAbort);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(xhr.responseText);
+      } else {
+        reject(new Error(xhr.responseText || `MEGA direct chunk upload failed (${xhr.status})`));
+      }
+    };
+
+    xhr.ontimeout = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error('MEGA direct chunk upload timed out'));
+    };
+
+    xhr.onerror = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error('Network error during direct MEGA chunk upload'));
+    };
+
+    xhr.send(blob);
+  });
+}
+
+async function uploadDirectBrowserToMega(params: {
+  kind: 'commit' | 'release';
   repoId: string;
   commitHash?: string;
   version?: string;
   filename: string;
-  stagePrefix: string;
   data: Uint8Array | Blob;
   totalSize: number;
   token: string;
   onProgress?: (percent: number, loaded: number, total: number) => void;
   signal?: AbortSignal;
-}): Promise<string> {
+}): Promise<{ repo_folder_id: string; target_folder_id: string; file: MegaUploadedNode }> {
   const {
-    action, repoId, commitHash, version, filename, stagePrefix,
+    kind, repoId, commitHash, version, filename,
     data, totalSize, token, onProgress, signal,
   } = params;
+
+  const initRes = await fetch(`${supabaseUrl}/functions/v1/mega-storage?action=init-upload`, {
+    method: 'POST',
+    headers: {
+      apikey: ANON_KEY,
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    signal,
+    body: JSON.stringify({
+      kind,
+      repo_id: repoId,
+      commit_hash: commitHash,
+      version,
+      total_size: totalSize,
+    }),
+  });
+
+  if (!initRes.ok) {
+    const errText = await initRes.text().catch(() => '');
+    throw new Error(errText || `MEGA init-upload failed (${initRes.status})`);
+  }
+
+  const initData = (await initRes.json()) as {
+    upload_url: string;
+    repo_folder_id: string;
+    target_folder_id: string;
+  };
 
   const blob =
     data instanceof Blob
       ? data
       : new Blob([data as unknown as BlobPart], { type: 'application/octet-stream' });
 
-  const totalChunks = Math.max(1, Math.ceil(blob.size / MEGA_STAGE_PART_BYTES));
-  const uploadedPaths: string[] = [];
+  const ranges = getMegaChunkRanges(blob.size);
+  const encryptor = await createMegaEncryptor(ranges.length);
+  let completionHandle = '';
 
   try {
-    for (let i = 0; i < totalChunks; i++) {
+    for (let i = 0; i < ranges.length; i++) {
       if (signal?.aborted) {
         throw new DOMException('Upload cancelled by user', 'AbortError');
       }
-      const start = i * MEGA_STAGE_PART_BYTES;
-      const end = Math.min(blob.size, start + MEGA_STAGE_PART_BYTES);
-      const slice = blob.slice(start, end);
-      const partPath = `${stagePrefix}/part-${i}`;
+      const { start, end } = ranges[i];
+      const plainBuf = new Uint8Array(await blob.slice(start, end).arrayBuffer());
+      const encryptedChunk = await encryptor.encryptChunk(i, start, plainBuf);
 
-      await uploadWithXhr({
-        url: `${supabaseUrl}/storage/v1/object/repo-storage/${partPath}`,
-        token,
-        data: slice,
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'x-upsert': 'true',
-        },
+      const chunkUrl = `${initData.upload_url}/${start}`;
+      const resText = await uploadChunkDirectToMegaUrl({
+        url: chunkUrl,
+        data: encryptedChunk,
         signal,
-        onProgress: (_pct, loaded) => {
+        onProgress: (loaded) => {
           const overallLoaded = Math.min(totalSize, start + loaded);
-          const overallPct = Math.min(88, Math.round((overallLoaded / Math.max(1, totalSize)) * 88));
+          const overallPct = Math.min(96, Math.round((overallLoaded / Math.max(1, totalSize)) * 96));
           onProgress?.(overallPct, overallLoaded, totalSize);
         },
       });
-      uploadedPaths.push(partPath);
+
+      if (resText && resText.trim()) {
+        completionHandle = resText.trim();
+      }
     }
 
-    onProgress?.(90, totalSize, totalSize);
-    const assembleRes = await fetch(`${supabaseUrl}/functions/v1/mega-storage?action=${action}`, {
+    if (!completionHandle) {
+      throw new Error('MEGA did not return a completion handle after uploading chunks');
+    }
+
+    const keys = await encryptor.finalizeKeys();
+    const completeRes = await fetch(`${supabaseUrl}/functions/v1/mega-storage?action=complete-upload`, {
       method: 'POST',
       headers: {
         apikey: ANON_KEY,
@@ -214,25 +299,32 @@ async function uploadStagedToMega(params: {
       },
       signal,
       body: JSON.stringify({
-        repo_id: repoId,
-        commit_hash: commitHash,
-        version,
+        target_folder_id: initData.target_folder_id,
         filename,
-        stage_prefix: stagePrefix,
-        total_chunks: totalChunks,
+        completion_handle: completionHandle,
+        aes_key_b64: keys.aesKeyB64,
+        obfuscated_key_b64: keys.obfuscatedKeyB64,
         total_size: totalSize,
       }),
     });
 
-    if (!assembleRes.ok) {
-      const errText = await assembleRes.text().catch(() => '');
-      throw new Error(errText || `MEGA assemble failed (${assembleRes.status})`);
+    if (!completeRes.ok) {
+      const errText = await completeRes.text().catch(() => '');
+      throw new Error(errText || `MEGA complete-upload failed (${completeRes.status})`);
     }
+
+    const completeData = (await completeRes.json()) as { file: MegaUploadedNode };
     onProgress?.(100, totalSize, totalSize);
-    return await assembleRes.text();
+
+    return {
+      repo_folder_id: initData.repo_folder_id,
+      target_folder_id: initData.target_folder_id,
+      file: completeData.file,
+    };
   } catch (err) {
-    if (uploadedPaths.length > 0) {
-      await supabase.storage.from('repo-storage').remove(uploadedPaths).catch(() => undefined);
+    // Clean up empty MEGA commit/release folder if aborted or failed
+    if (initData.target_folder_id) {
+      await deleteMegaNodes([initData.target_folder_id]).catch(() => undefined);
     }
     throw err;
   }
@@ -250,23 +342,22 @@ export async function uploadCommitToMega(params: {
   const token = await requireAccessToken();
   const filename = params.filename ?? 'source.zip';
 
-  if (params.totalSize > MEGA_DIRECT_BODY_LIMIT_BYTES) {
-    const rawText = await uploadStagedToMega({
-      action: 'assemble-commit',
+  if (params.totalSize > MEGA_EDGE_UPLOAD_LIMIT_BYTES) {
+    const directRes = await uploadDirectBrowserToMega({
+      kind: 'commit',
       repoId: params.repoId,
       commitHash: params.commitHash,
       filename,
-      stagePrefix: `${params.repoId}/${params.commitHash}/_mega_stage`,
       data: params.data,
       totalSize: params.totalSize,
       token,
       onProgress: params.onProgress,
       signal: params.signal,
     });
-    return JSON.parse(rawText) as {
-      repo_folder_id: string;
-      commit_folder_id: string;
-      file: MegaUploadedNode;
+    return {
+      repo_folder_id: directRes.repo_folder_id,
+      commit_folder_id: directRes.target_folder_id,
+      file: directRes.file,
     };
   }
 
@@ -301,22 +392,21 @@ export async function uploadReleaseToMega(params: {
 }): Promise<{ repo_folder_id: string; release_folder_id: string; file: MegaUploadedNode }> {
   const token = await requireAccessToken();
 
-  if (params.file.size > MEGA_DIRECT_BODY_LIMIT_BYTES) {
-    const rawText = await uploadStagedToMega({
-      action: 'assemble-release',
+  if (params.file.size > MEGA_EDGE_UPLOAD_LIMIT_BYTES) {
+    const directRes = await uploadDirectBrowserToMega({
+      kind: 'release',
       repoId: params.repoId,
       version: params.version,
       filename: params.filename,
-      stagePrefix: `releases/${params.repoId}/${params.version}/_mega_stage`,
       data: params.file,
       totalSize: params.file.size,
       token,
       onProgress: params.onProgress,
     });
-    return JSON.parse(rawText) as {
-      repo_folder_id: string;
-      release_folder_id: string;
-      file: MegaUploadedNode;
+    return {
+      repo_folder_id: directRes.repo_folder_id,
+      release_folder_id: directRes.target_folder_id,
+      file: directRes.file,
     };
   }
 

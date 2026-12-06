@@ -3,6 +3,7 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.0';
 import { unzipSync, zipSync } from 'https://esm.sh/fflate@0.8.2';
 import { requireAuth } from '../_shared/auth.ts';
 import {
+  completeMegaDirectUpload,
   deleteMegaNode,
   downloadMegaBytes,
   downloadMegaStream,
@@ -10,6 +11,7 @@ import {
   ensureMegaCommitFolder,
   ensureMegaReleaseFolder,
   findMegaNodeById,
+  initMegaDirectUpload,
   isMegaConfigured,
   uploadBytesToMega,
   uploadStreamToMega,
@@ -449,6 +451,90 @@ serve(async (req) => {
 
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
     const action = queryAction || (typeof body.action === 'string' ? body.action.trim().toLowerCase() : '');
+
+    if (action === 'init-upload') {
+      const kind = typeof body.kind === 'string' ? body.kind.trim().toLowerCase() : 'commit';
+      const repoId = typeof body.repo_id === 'string' ? body.repo_id.trim() : '';
+      const commitHash = typeof body.commit_hash === 'string' ? body.commit_hash.trim() : '';
+      const version = typeof body.version === 'string' ? body.version.trim() : '';
+      const totalSize = Number(body.total_size ?? 0);
+
+      if (
+        !repoId ||
+        !Number.isFinite(totalSize) ||
+        totalSize <= 0 ||
+        (kind === 'commit' && !commitHash) ||
+        (kind === 'release' && !version)
+      ) {
+        return jsonResponse({ error: 'Missing or invalid init-upload parameters' }, 400);
+      }
+
+      const { data: repoRow } = await supabase
+        .from('repositories')
+        .select('mega_folder_id')
+        .eq('id', repoId)
+        .maybeSingle();
+
+      let repoFolderId = '';
+      let targetFolderId = '';
+
+      if (kind === 'release') {
+        const ensured = await ensureMegaReleaseFolder(repoId, version, repoRow?.mega_folder_id);
+        repoFolderId = ensured.repoFolderId;
+        targetFolderId = ensured.releaseFolderId;
+      } else {
+        const ensured = await ensureMegaCommitFolder(repoId, commitHash, repoRow?.mega_folder_id);
+        repoFolderId = ensured.repoFolderId;
+        targetFolderId = ensured.commitFolderId;
+      }
+
+      if (repoRow && !repoRow.mega_folder_id && repoFolderId) {
+        await supabase.from('repositories').update({ mega_folder_id: repoFolderId }).eq('id', repoId);
+      }
+
+      const uploadUrl = await initMegaDirectUpload(totalSize);
+      return jsonResponse({
+        success: true,
+        upload_url: uploadUrl,
+        repo_folder_id: repoFolderId,
+        target_folder_id: targetFolderId,
+      });
+    }
+
+    if (action === 'complete-upload') {
+      const targetFolderId =
+        typeof body.target_folder_id === 'string' ? body.target_folder_id.trim() : '';
+      const filename = typeof body.filename === 'string' ? body.filename.trim() : 'source.zip';
+      const completionHandle =
+        typeof body.completion_handle === 'string' ? body.completion_handle.trim() : '';
+      const aesKeyB64 = typeof body.aes_key_b64 === 'string' ? body.aes_key_b64.trim() : '';
+      const obfuscatedKeyB64 =
+        typeof body.obfuscated_key_b64 === 'string' ? body.obfuscated_key_b64.trim() : '';
+      const totalSize = Number(body.total_size ?? 0);
+
+      if (!targetFolderId || !completionHandle || !aesKeyB64 || !obfuscatedKeyB64 || totalSize <= 0) {
+        return jsonResponse({ error: 'Missing complete-upload parameters' }, 400);
+      }
+
+      const targetFolder = await findMegaNodeById(targetFolderId);
+      if (!targetFolder) {
+        return jsonResponse({ error: `Target MEGA folder not found: ${targetFolderId}` }, 404);
+      }
+
+      const uploaded = await completeMegaDirectUpload({
+        name: filename,
+        targetFolder,
+        completionHandle,
+        aesKeyB64,
+        obfuscatedKeyB64,
+        sizeBytes: totalSize,
+      });
+
+      return jsonResponse({
+        success: true,
+        file: uploaded,
+      });
+    }
 
     if (action === 'assemble-commit' || action === 'assemble-release') {
       const repoId = typeof body.repo_id === 'string' ? body.repo_id.trim() : '';

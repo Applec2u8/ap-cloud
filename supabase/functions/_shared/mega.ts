@@ -10,6 +10,8 @@
 
 import { Storage } from 'npm:megajs@1';
 import { Readable } from 'node:stream';
+import { createCipheriv } from 'node:crypto';
+import { Buffer } from 'node:buffer';
 
 export interface MegaConfig {
   email: string;
@@ -54,8 +56,12 @@ interface MegaStorageLike {
   ready: Promise<MegaStorageLike>;
   root: MegaFileLike;
   files: Record<string, MegaFileLike>;
+  key?: Uint8Array;
+  api?: {
+    request: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  };
   upload: (
-    options: { name: string; size?: number; target?: MegaFileLike },
+    options: { name: string; size?: number; target?: MegaFileLike; maxConnections?: number },
     data?: Uint8Array | NodeJS.ReadableStream,
   ) => { complete: Promise<MegaFileLike> };
   reload: (force?: boolean) => Promise<MegaStorageLike>;
@@ -302,7 +308,7 @@ export async function uploadBytesToMega(options: {
 
   const storage = await getMegaStorage();
   const up = storage.upload(
-    { name: cleanName, size: bytes.byteLength, target: targetFolder },
+    { name: cleanName, size: bytes.byteLength, target: targetFolder, maxConnections: 1 },
     bytes,
   );
   const file = await up.complete;
@@ -338,7 +344,7 @@ export async function uploadStreamToMega(options: {
   const storage = await getMegaStorage();
   const nodeStream = Readable.fromWeb(stream as unknown as ReadableStream);
   const up = storage.upload(
-    { name: cleanName, size: sizeBytes, target: targetFolder },
+    { name: cleanName, size: sizeBytes, target: targetFolder, maxConnections: 1 },
     nodeStream,
   );
   const file = await up.complete;
@@ -347,6 +353,108 @@ export async function uploadStreamToMega(options: {
     nodeId: file.nodeId ?? '',
     name: file.name ?? cleanName,
     size: typeof file.size === 'number' ? file.size : sizeBytes,
+    directory: false,
+  };
+}
+
+function toMegaBase64(bytes: Uint8Array): string {
+  return Buffer.from(bytes)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+function fromStandardBase64(b64: string): Uint8Array {
+  return new Uint8Array(Buffer.from(b64, 'base64'));
+}
+
+export async function initMegaDirectUpload(sizeBytes: number): Promise<string> {
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+    throw new Error('initMegaDirectUpload requires positive sizeBytes');
+  }
+  const storage = await getMegaStorage();
+  if (!storage.api?.request) {
+    throw new Error('MEGA storage.api.request is unavailable');
+  }
+  const res = await storage.api.request({ a: 'u', s: sizeBytes });
+  const uploadUrl = typeof res?.p === 'string' ? res.p : '';
+  if (!uploadUrl) {
+    throw new Error('MEGA did not return an upload URL');
+  }
+  return uploadUrl;
+}
+
+export async function completeMegaDirectUpload(options: {
+  name: string;
+  targetFolder: MegaFileLike;
+  completionHandle: string;
+  aesKeyB64: string;
+  obfuscatedKeyB64: string;
+  sizeBytes: number;
+}): Promise<MegaNodeInfo> {
+  const { name, targetFolder, completionHandle, aesKeyB64, obfuscatedKeyB64, sizeBytes } = options;
+  const cleanName = name.trim();
+  if (!cleanName || !completionHandle) {
+    throw new Error('completeMegaDirectUpload requires name and completionHandle');
+  }
+
+  const existing = (targetFolder.children ?? []).find(
+    (c) => !c.directory && c.name === cleanName,
+  );
+  if (existing) {
+    await existing.delete(true).catch(() => undefined);
+  }
+
+  const storage = await getMegaStorage();
+  if (!storage.api?.request || !storage.key || !targetFolder.nodeId) {
+    throw new Error('MEGA session key or target folder nodeId is unavailable');
+  }
+
+  const aesKey = fromStandardBase64(aesKeyB64);
+  const obfKey = fromStandardBase64(obfuscatedKeyB64);
+  if (aesKey.byteLength !== 16 || obfKey.byteLength !== 32) {
+    throw new Error('Invalid MEGA key lengths');
+  }
+
+  // Encrypt attributes: "MEGA" + JSON({"n": filename}), zero-padded to 16-byte multiple
+  const rawAttrs = new TextEncoder().encode(`MEGA${JSON.stringify({ n: cleanName })}`);
+  const paddedLen = Math.max(16, Math.ceil(rawAttrs.byteLength / 16) * 16);
+  const paddedAttrs = Buffer.alloc(paddedLen);
+  Buffer.from(rawAttrs).copy(paddedAttrs);
+
+  const attrCipher = createCipheriv('aes-128-cbc', Buffer.from(aesKey), Buffer.alloc(16));
+  attrCipher.setAutoPadding(false);
+  const encAttrs = Buffer.concat([attrCipher.update(paddedAttrs), attrCipher.final()]);
+
+  // Encrypt 32-byte obfuscated file key with account master key (AES-128-ECB)
+  const keyCipher = createCipheriv('aes-128-ecb', Buffer.from(storage.key).subarray(0, 16), null);
+  keyCipher.setAutoPadding(false);
+  const encKey = Buffer.concat([keyCipher.update(Buffer.from(obfKey)), keyCipher.final()]);
+
+  const putRes = await storage.api.request({
+    a: 'p',
+    t: targetFolder.nodeId,
+    n: [
+      {
+        h: completionHandle,
+        t: 0,
+        a: toMegaBase64(encAttrs),
+        k: toMegaBase64(encKey),
+      },
+    ],
+  });
+
+  const createdNodes = Array.isArray(putRes?.f) ? (putRes.f as Array<{ h?: string; s?: number }>) : [];
+  const nodeId = typeof createdNodes[0]?.h === 'string' ? createdNodes[0].h : '';
+  if (!nodeId) {
+    throw new Error('MEGA put-nodes (a: "p") did not return a nodeId');
+  }
+
+  return {
+    nodeId,
+    name: cleanName,
+    size: sizeBytes,
     directory: false,
   };
 }
