@@ -10,8 +10,6 @@
 
 import { Storage } from 'npm:megajs@1';
 import { Readable } from 'node:stream';
-import { createCipheriv } from 'node:crypto';
-import { Buffer } from 'node:buffer';
 
 export interface MegaConfig {
   email: string;
@@ -358,15 +356,61 @@ export async function uploadStreamToMega(options: {
 }
 
 function toMegaBase64(bytes: Uint8Array): string {
-  return Buffer.from(bytes)
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/g, '');
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
 function fromStandardBase64(b64: string): Uint8Array {
-  return new Uint8Array(Buffer.from(b64, 'base64'));
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function toUint8Array16(raw: unknown): Uint8Array {
+  if (raw instanceof Uint8Array && raw.byteLength >= 16) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, 16);
+  }
+  if (ArrayBuffer.isView(raw) && raw.byteLength >= 16) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, 16);
+  }
+  if (raw instanceof ArrayBuffer && raw.byteLength >= 16) {
+    return new Uint8Array(raw, 0, 16);
+  }
+  throw new Error('MEGA session master key is not a valid 16-byte buffer');
+}
+
+async function encryptAes128CbcZeroIv(key16: Uint8Array, plain: Uint8Array): Promise<Uint8Array> {
+  const cryptoKey = await crypto.subtle.importKey(
+    'raw',
+    key16 as BufferSource,
+    { name: 'AES-CBC' },
+    false,
+    ['encrypt'],
+  );
+  const encrypted = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: 'AES-CBC', iv: new Uint8Array(16) as BufferSource },
+      cryptoKey,
+      plain as BufferSource,
+    ),
+  );
+  // Strip trailing 16-byte PKCS7 padding block
+  return encrypted.slice(0, plain.byteLength);
+}
+
+async function encryptAes128Ecb32(key16: Uint8Array, plain32: Uint8Array): Promise<Uint8Array> {
+  const block0 = await encryptAes128CbcZeroIv(key16, plain32.subarray(0, 16));
+  const block1 = await encryptAes128CbcZeroIv(key16, plain32.subarray(16, 32));
+  const out = new Uint8Array(32);
+  out.set(block0, 0);
+  out.set(block1, 16);
+  return out;
 }
 
 export async function initMegaDirectUpload(sizeBytes: number): Promise<string> {
@@ -420,17 +464,14 @@ export async function completeMegaDirectUpload(options: {
   // Encrypt attributes: "MEGA" + JSON({"n": filename}), zero-padded to 16-byte multiple
   const rawAttrs = new TextEncoder().encode(`MEGA${JSON.stringify({ n: cleanName })}`);
   const paddedLen = Math.max(16, Math.ceil(rawAttrs.byteLength / 16) * 16);
-  const paddedAttrs = Buffer.alloc(paddedLen);
-  Buffer.from(rawAttrs).copy(paddedAttrs);
+  const paddedAttrs = new Uint8Array(paddedLen);
+  paddedAttrs.set(rawAttrs);
 
-  const attrCipher = createCipheriv('aes-128-cbc', Buffer.from(aesKey), Buffer.alloc(16));
-  attrCipher.setAutoPadding(false);
-  const encAttrs = Buffer.concat([attrCipher.update(paddedAttrs), attrCipher.final()]);
+  const encAttrs = await encryptAes128CbcZeroIv(aesKey, paddedAttrs);
 
   // Encrypt 32-byte obfuscated file key with account master key (AES-128-ECB)
-  const keyCipher = createCipheriv('aes-128-ecb', Buffer.from(storage.key).subarray(0, 16), null);
-  keyCipher.setAutoPadding(false);
-  const encKey = Buffer.concat([keyCipher.update(Buffer.from(obfKey)), keyCipher.final()]);
+  const masterKey16 = toUint8Array16(storage.key);
+  const encKey = await encryptAes128Ecb32(masterKey16, obfKey);
 
   const putRes = await storage.api.request({
     a: 'p',

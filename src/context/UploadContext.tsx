@@ -83,20 +83,24 @@ export interface StartReleaseUploadParams {
   onSuccess?: () => void;
 }
 
+export interface StartFolderUploadParams {
+  owner: string;
+  repoName: string;
+  files: { path: string; file: File }[];
+  commitMessage: string;
+  preparedArchive?: PreparedUploadArchive;
+  indexDiff?: FileIndexDiffResult | null;
+  forceFullUpload?: boolean;
+  visibilityMap?: VisibilityMap;
+}
+
 interface UploadContextValue {
   task: UploadTask | null;
   isActive: boolean;
-  startFolderUpload: (params: {
-    owner: string;
-    repoName: string;
-    files: { path: string; file: File }[];
-    commitMessage: string;
-    preparedArchive?: PreparedUploadArchive;
-    indexDiff?: FileIndexDiffResult | null;
-    forceFullUpload?: boolean;
-    visibilityMap?: VisibilityMap;
-  }) => Promise<void>;
+  canRetry: boolean;
+  startFolderUpload: (params: StartFolderUploadParams) => Promise<void>;
   startReleaseUpload: (params: StartReleaseUploadParams) => Promise<void>;
+  retryUpload: () => Promise<void>;
   cancelUpload: () => void;
   dismissTask: () => void;
 }
@@ -975,28 +979,22 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, [runChunkedPipeline, updateTask]);
 
   const startFolderUpload = useCallback(
-    async ({
-      owner,
-      repoName,
-      files,
-      commitMessage,
-      preparedArchive,
-      indexDiff,
-      forceFullUpload,
-      visibilityMap,
-    }: {
-      owner: string;
-      repoName: string;
-      files: { path: string; file: File }[];
-      commitMessage: string;
-      preparedArchive?: PreparedUploadArchive;
-      indexDiff?: FileIndexDiffResult | null;
-      forceFullUpload?: boolean;
-      visibilityMap?: VisibilityMap;
-    }) => {
+    async (params: StartFolderUploadParams) => {
+      const {
+        owner,
+        repoName,
+        files,
+        commitMessage,
+        preparedArchive,
+        indexDiff,
+        forceFullUpload,
+        visibilityMap,
+      } = params;
       if (taskRef.current && isStatusActive(taskRef.current.status)) {
         throw new Error('An upload is already in progress. Cancel or wait for it to finish.');
       }
+      lastUploadRef.current = { kind: 'commit', params };
+      setHasRetryablePayload(true);
 
       const tempId = `upload_${Date.now()}`;
       if (indexDiff || files.length > 0) {
@@ -1123,23 +1121,33 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [runChunkedPipeline, updateTask],
   );
 
+  const lastUploadRef = useRef<
+    | { kind: 'commit'; params: StartFolderUploadParams }
+    | { kind: 'release'; params: StartReleaseUploadParams }
+    | null
+  >(null);
+  const [hasRetryablePayload, setHasRetryablePayload] = useState(false);
+
   const startReleaseUpload = useCallback(
-    async ({
-      repoId,
-      repoName,
-      owner,
-      appName,
-      version,
-      releaseNotes,
-      isPublic,
-      isLatest,
-      file,
-      supabaseStoragePath,
-      onSuccess,
-    }: StartReleaseUploadParams) => {
+    async (params: StartReleaseUploadParams) => {
+      const {
+        repoId,
+        repoName,
+        owner,
+        appName,
+        version,
+        releaseNotes,
+        isPublic,
+        isLatest,
+        file,
+        supabaseStoragePath,
+        onSuccess,
+      } = params;
       if (taskRef.current && isStatusActive(taskRef.current.status)) {
         throw new Error('An upload is already in progress. Cancel or wait for it to finish.');
       }
+      lastUploadRef.current = { kind: 'release', params };
+      setHasRetryablePayload(true);
 
       const tempId = `release_${Date.now()}`;
       const cleanVersion = version.trim();
@@ -1407,10 +1415,32 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (taskRef.current) {
       void deleteZipFromIdb(taskRef.current.id);
     }
+    lastUploadRef.current = null;
+    setHasRetryablePayload(false);
     updateTask(null);
   }, [updateTask]);
 
+  const retryUpload = useCallback(async () => {
+    if (taskRef.current && isStatusActive(taskRef.current.status)) return;
+    const last = lastUploadRef.current;
+    if (!last) return;
+
+    if (taskRef.current) {
+      void deleteZipFromIdb(taskRef.current.id);
+    }
+    taskRef.current = null;
+    updateTask(null);
+
+    if (last.kind === 'commit') {
+      await startFolderUpload(last.params);
+    } else {
+      await startReleaseUpload(last.params);
+    }
+  }, [startFolderUpload, startReleaseUpload, updateTask]);
+
   const isActive = !!task && isStatusActive(task.status);
+  const canRetry =
+    hasRetryablePayload && !!task && (task.status === 'error' || task.status === 'cancelled');
 
   useEffect(() => {
     if (!isActive) return;
@@ -1424,7 +1454,16 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   return (
     <UploadContext.Provider
-      value={{ task, isActive, startFolderUpload, startReleaseUpload, cancelUpload, dismissTask }}
+      value={{
+        task,
+        isActive,
+        canRetry,
+        startFolderUpload,
+        startReleaseUpload,
+        retryUpload,
+        cancelUpload,
+        dismissTask,
+      }}
     >
       {children}
     </UploadContext.Provider>

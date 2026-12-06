@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { useUpload } from '@/context/UploadContext';
 import { Progress } from '@/components/ui/progress';
 import {
-  Loader2, CheckCircle2, AlertTriangle, X, Ban, Minimize2, Maximize2, Upload, GripHorizontal,
+  Loader2, CheckCircle2, AlertTriangle, X, Ban, Minimize2, Maximize2, Upload, GripHorizontal, RotateCcw,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -40,7 +40,7 @@ function loadSavedPosition(): WidgetPos | null {
 }
 
 const BackgroundUploadWidget: React.FC = () => {
-  const { task, isActive, cancelUpload, dismissTask } = useUpload();
+  const { task, isActive, canRetry, retryUpload, cancelUpload, dismissTask } = useUpload();
   const [minimized, setMinimized] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
   const [position, setPosition] = useState<WidgetPos | null>(() => loadSavedPosition());
@@ -220,6 +220,16 @@ const BackgroundUploadWidget: React.FC = () => {
               {secondsLeft}s
             </span>
           )}
+          {minimized && (isError || isCancelled) && canRetry && (
+            <button
+              type="button"
+              onClick={() => void retryUpload()}
+              title="Try Again"
+              className="rounded-md p-1 text-blue-500 hover:bg-blue-500/10 transition"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setMinimized((m) => !m)}
@@ -311,15 +321,31 @@ const BackgroundUploadWidget: React.FC = () => {
             </div>
           )}
 
-          {(isError || isCancelled) && task.error && (
-            <p
-              className={cn(
-                'text-[11px] leading-snug break-words',
-                isCancelled ? 'text-amber-600 dark:text-amber-400' : 'text-red-500',
+          {(isError || isCancelled) && (
+            <div className="flex flex-col gap-2">
+              {task.error && (
+                <p
+                  className={cn(
+                    'text-[11px] leading-snug break-words',
+                    isCancelled ? 'text-amber-600 dark:text-amber-400' : 'text-red-500',
+                  )}
+                >
+                  {task.error}
+                </p>
               )}
-            >
-              {task.error}
-            </p>
+              {canRetry && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => void retryUpload()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 py-1 text-[11px] font-semibold text-blue-500 hover:bg-blue-500/20 transition"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Try Again
+                  </button>
+                </div>
+              )}
+            </div>
           )}
         </div>
       )}

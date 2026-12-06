@@ -1,6 +1,6 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 import {
-  Upload, X, CheckCircle, Loader2, FolderArchive, FileText, HelpCircle, GitCommit, MessageSquare, Plus, Pencil, ChevronDown, AlertTriangle, Images, Camera, Files
+  Upload, X, CheckCircle, Loader2, FolderArchive, FileText, HelpCircle, GitCommit, MessageSquare, Plus, Pencil, ChevronDown, AlertTriangle, Images, Camera, Files, RotateCcw
 } from 'lucide-react';
 import { ApCloudHelpModal } from './ApCloudHelpModal';
 import { UploadSourcePickerModal } from './UploadSourcePickerModal';
@@ -476,7 +476,7 @@ const CommitMessageModal: React.FC<{
 
 // ── Main ManualUpload Component ───────────────────────────────────────────────
 const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSuccess }) => {
-  const { task, isActive, startFolderUpload, cancelUpload, dismissTask } = useUpload();
+  const { task, isActive, canRetry, startFolderUpload, retryUpload, cancelUpload, dismissTask } = useUpload();
   const { repoInfo, commits, activeCommit, files: repoFiles } = useRepo();
   const { visibilityMap } = useFileVisibility(repoInfo?.id);
   const [isDragging, setIsDragging] = useState(false);
@@ -1001,9 +1001,23 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
               </div>
 
               {error && (
-                <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-400 flex items-start gap-2">
-                  <X className="h-4 w-4 mt-0.5 flex-shrink-0" />
-                  <span>{error}</span>
+                <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-400 flex items-center justify-between gap-3 flex-wrap">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <X className="h-4 w-4 mt-0.5 flex-shrink-0" />
+                    <span className="break-words">{error}</span>
+                  </div>
+                  {canRetry && !localError && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void retryUpload()}
+                      className="h-7 px-2.5 text-xs border-red-500/30 text-red-400 hover:bg-red-500/15 shrink-0"
+                    >
+                      <RotateCcw className="h-3 w-3 mr-1.5" />
+                      Try Again
+                    </Button>
+                  )}
                 </div>
               )}
 
