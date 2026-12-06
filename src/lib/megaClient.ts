@@ -157,7 +157,9 @@ function uploadChunkDirectToMegaUrl(options: {
   signal?: AbortSignal;
 }): Promise<string> {
   const { url, data, onProgress, signal } = options;
-  const blob = new Blob([data as unknown as BlobPart], { type: 'application/octet-stream' });
+  // Omit Blob `type` so XHR does not attach `Content-Type: application/octet-stream`,
+  // avoiding a CORS preflight that userstorage.mega.co.nz rejects.
+  const blob = new Blob([data as unknown as BlobPart]);
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
