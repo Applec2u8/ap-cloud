@@ -334,7 +334,7 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
           megaCommitFolderId = megaRes.commit_folder_id;
           megaArchiveNodeId = megaRes.file.nodeId;
-          finalStorageMode = isDirectSingleUpload ? 'direct' : 'merged';
+          finalStorageMode = 'direct';
           currentUploaded = totalChunks;
           updateTask((prev) =>
             prev
@@ -1020,7 +1020,10 @@ export const UploadProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               file: item.file,
             }))
             : files;
-        const archive = preparedArchive ?? (await prepareUploadArchive(archiveFiles));
+        const targetProvider = resolveUploadProvider('source_zip');
+        const archive =
+          preparedArchive ??
+          (await prepareUploadArchive(archiveFiles, { provider: targetProvider }));
 
         if (abortController.signal.aborted) {
           throw new DOMException('Upload cancelled by user', 'AbortError');

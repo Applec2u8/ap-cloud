@@ -24,11 +24,40 @@ import {
   type PreparedUploadArchive,
   type UploadFilesAnalysis,
 } from '@/lib/uploadPrep';
+import { resolveUploadProvider } from '@/lib/storageRouting';
 
 interface ManualUploadProps {
   owner: string;
   repoName: string;
   onUploadSuccess?: () => void;
+}
+
+function mergeBatchFiles(
+  existing: { path: string; file: File }[],
+  incoming: { path: string; file: File }[],
+): { path: string; file: File }[] {
+  const usedPaths = new Set(existing.map((f) => f.path));
+  const merged = [...existing];
+
+  for (const item of incoming) {
+    let candidate = item.path;
+    if (usedPaths.has(candidate)) {
+      const dotIdx = candidate.lastIndexOf('.');
+      const slashIdx = candidate.lastIndexOf('/');
+      const hasExt = dotIdx > slashIdx && dotIdx > 0;
+      const base = hasExt ? candidate.slice(0, dotIdx) : candidate;
+      const ext = hasExt ? candidate.slice(dotIdx) : '';
+      let counter = 2;
+      while (usedPaths.has(`${base}_${counter}${ext}`)) {
+        counter++;
+      }
+      candidate = `${base}_${counter}${ext}`;
+    }
+    usedPaths.add(candidate);
+    merged.push({ path: candidate, file: item.file });
+  }
+
+  return merged;
 }
 
 // ── Commit Message Modal ──────────────────────────────────────────────────────
@@ -41,6 +70,9 @@ const CommitMessageModal: React.FC<{
   isPreviewing: boolean;
   previewError: string | null;
   initialMessage: string;
+  onAddGallery?: () => void;
+  onAddCamera?: () => void;
+  onAddFiles?: () => void;
   onConfirm: (message: string, forceFullUpload: boolean) => void;
   onCancel: () => void;
 }> = ({
@@ -52,6 +84,9 @@ const CommitMessageModal: React.FC<{
   isPreviewing,
   previewError,
   initialMessage,
+  onAddGallery,
+  onAddCamera,
+  onAddFiles,
   onConfirm,
   onCancel,
 }) => {
@@ -352,6 +387,49 @@ const CommitMessageModal: React.FC<{
             </div>
           )}
 
+          {(onAddGallery || onAddCamera || onAddFiles) && (
+            <div className="rounded-xl border border-border/60 bg-muted/20 p-2.5 flex flex-col gap-1.5">
+              <span className="text-[11px] font-medium text-muted-foreground">
+                เพิ่มรูปหรือไฟล์เข้า Commit เดียวกัน (ไม่สร้าง Commit แยก):
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {onAddGallery && (
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={onAddGallery}
+                    className="inline-flex items-center gap-1 rounded-lg border border-border/70 bg-background hover:bg-muted px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors disabled:opacity-50"
+                  >
+                    <Images className="h-3 w-3 text-blue-500" />
+                    + คลังรูปภาพ
+                  </button>
+                )}
+                {onAddCamera && (
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={onAddCamera}
+                    className="inline-flex items-center gap-1 rounded-lg border border-border/70 bg-background hover:bg-muted px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors disabled:opacity-50 sm:hidden"
+                  >
+                    <Camera className="h-3 w-3 text-emerald-500" />
+                    + ถ่ายรูปเพิ่ม
+                  </button>
+                )}
+                {onAddFiles && (
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={onAddFiles}
+                    className="inline-flex items-center gap-1 rounded-lg border border-border/70 bg-background hover:bg-muted px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors disabled:opacity-50"
+                  >
+                    <Files className="h-3 w-3 text-purple-500" />
+                    + เลือกไฟล์เพิ่ม
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           <div>
             <label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-1.5 block">
               Commit Message
@@ -480,12 +558,14 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
         await new Promise<void>((r) => setTimeout(r, 0));
         if (controller.signal.aborted || previewSeqRef.current !== seq) return;
 
-        // Step 1: Instant metadata scan (detects >50 MB single files before reading any bytes)
-        const analysis = await analyzeUploadFiles(files);
+        const targetProvider = resolveUploadProvider('source_zip');
+
+        // Step 1: Instant metadata scan (detects >50 MB single files for Supabase; skipped for MEGA)
+        const analysis = await analyzeUploadFiles(files, { provider: targetProvider });
         if (controller.signal.aborted || previewSeqRef.current !== seq) return;
         setPendingAnalysis(analysis);
 
-        if (analysis.oversizedFiles.length > 0) {
+        if (targetProvider !== 'mega' && analysis.oversizedFiles.length > 0) {
           setPreviewError(formatOversizedFilesError(analysis.oversizedFiles));
           return;
         }
@@ -494,7 +574,11 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
         let prevIndex = null;
         const headCommit = commits[0] ?? null;
         if (repoInfo && headCommit) {
-          prevIndex = await fetchCommitFileIndex(repoInfo.id, headCommit.commit_hash);
+          prevIndex = await fetchCommitFileIndex(
+            repoInfo.id,
+            headCommit.commit_hash,
+            headCommit.storage_provider,
+          );
           if (!prevIndex && activeCommit?.id === headCommit.id && repoFiles.length > 0) {
             prevIndex = await synthesizeLegacyFileIndex({
               repoId: repoInfo.id,
@@ -532,6 +616,7 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
           : files;
 
         const res = await prepareUploadArchive(filesForArchive, {
+          provider: targetProvider,
           ...(diff.hasPreviousIndex ? {} : { analysis }),
           signal: controller.signal,
           onProgress: (p) => {
@@ -607,12 +692,15 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
   const handleFileInput = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
     setLocalError(null);
-    const files = Array.from(e.target.files).map(f => {
+    const incoming = Array.from(e.target.files).map(f => {
       const parts = f.webkitRelativePath.split('/');
       return { path: parts.length > 1 ? parts.slice(1).join('/') : f.name, file: f };
     });
     e.target.value = '';
-    openPreviewModal(files);
+    const merged = showCommitModal && pendingFiles
+      ? mergeBatchFiles(pendingFiles, incoming)
+      : mergeBatchFiles([], incoming);
+    openPreviewModal(merged);
   };
 
   const handleCommitConfirm = async (message: string, forceFullUpload: boolean) => {
@@ -684,6 +772,9 @@ const ManualUpload: React.FC<ManualUploadProps> = ({ owner, repoName, onUploadSu
           isPreviewing={isPreviewing}
           previewError={previewError}
           initialMessage={`New upload via web #${commits.length + 1}`}
+          onAddGallery={() => galleryInputRef.current?.click()}
+          onAddCamera={() => cameraInputRef.current?.click()}
+          onAddFiles={() => filesInputRef.current?.click()}
           onConfirm={handleCommitConfirm}
           onCancel={handleCommitCancel}
         />

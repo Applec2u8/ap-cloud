@@ -1,4 +1,4 @@
-﻿import React, { useMemo, useState, useCallback } from 'react';
+import React, { useMemo, useState, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Folder, FolderOpen, ChevronRight, Eye, EyeOff, Loader2, Lock } from 'lucide-react';
 import type { RepoFile } from '@/context/RepoContext';
@@ -16,7 +16,19 @@ const FILE_ICON_MAP: Record<string, string> = {
   lock: '🔒', zip: '📦', txt: '📄', rs: '🦀',
   py: '🐍', go: '🐹', rb: '💎', php: '🐘',
   java: '☕', kt: '🎯', swift: '🍎', c: '🔵', cpp: '🔵',
+  mp4: '🎬', mov: '🎬', webm: '🎬', mkv: '🎬', avi: '🎬',
+  m4v: '🎬', wmv: '🎬', flv: '🎬', '3gp': '🎬', ogv: '🎬',
 };
+
+const VIDEO_EXTENSIONS = new Set([
+  'mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v', 'wmv', 'flv',
+  '3gp', '3g2', 'mpeg', 'mpg', 'ts', 'mts', 'm2ts', 'ogv', 'vob', 'rmvb', 'asf',
+]);
+
+function isVideoFile(name: string): boolean {
+  const ext = name.split('.').pop()?.toLowerCase() ?? '';
+  return VIDEO_EXTENSIONS.has(ext);
+}
 
 function fileIcon(name: string): string {
   const ext = name.split('.').pop()?.toLowerCase() ?? '';
@@ -195,8 +207,11 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
     });
   };
 
-  // Non-admin clicking a private file: block navigation
+  const isVideo = isVideoFile(node.name);
+
+  // Non-admin clicking a private file or anyone clicking a video file: block navigation
   const handleFileClick = () => {
+    if (isVideo) return;
     if (!isAdmin && !effectivePublic) return; // blocked
     navigate(`/repo/${owner}/${repoName}/blob/${branch}/${node.fullPath}`);
   };
@@ -297,14 +312,25 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
       style={{ paddingLeft: filePadding, paddingRight: '10px' }}
     >
       <button
-        className={`flex items-center gap-2 min-w-0 flex-1 ${isPrivateForUser ? 'cursor-not-allowed' : ''}`}
+        className={`flex items-center gap-2 min-w-0 flex-1 ${isPrivateForUser || isVideo ? 'cursor-not-allowed' : ''}`}
         onClick={handleFileClick}
-        title={isPrivateForUser ? 'This file is private' : undefined}
+        title={
+          isVideo
+            ? 'ปิดการเปิดดูไฟล์วิดีโอบนหน้าเว็บเพื่อป้องกันเบราว์เซอร์ค้าง'
+            : isPrivateForUser
+              ? 'This file is private'
+              : undefined
+        }
       >
         <span className="text-[13px] flex-shrink-0 leading-none">{fileIcon(node.name)}</span>
-        <span className={`whitespace-nowrap sm:truncate transition-colors ${isActive ? '' : (!isPrivateForUser ? 'group-hover:text-blue-300' : '')}`}>
+        <span className={`whitespace-nowrap sm:truncate transition-colors ${isActive ? '' : (!isPrivateForUser && !isVideo ? 'group-hover:text-blue-300' : '')}`}>
           {node.name}
         </span>
+        {isVideo && (
+          <span className="ml-1 flex-shrink-0 rounded border border-amber-500/30 bg-amber-500/10 px-1 py-px text-[9px] font-medium text-amber-500 leading-none">
+            Video disabled
+          </span>
+        )}
         {isPrivateForUser && <Lock className="h-3 w-3 text-orange-400/70 flex-shrink-0 ml-1" />}
       </button>
 

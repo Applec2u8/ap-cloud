@@ -1,5 +1,6 @@
 import ignore from 'ignore';
 import { zipFilesInWorker, type WorkerZipProgress } from './archiveWorkerClient';
+import type { StorageProvider } from './storageRouting';
 
 export const DEFAULT_IGNORES = [
   'node_modules',
@@ -63,6 +64,7 @@ export function computeChunkPlan(
   archiveBytes: number,
   rawBytes: number,
   largestFile: FileSizeInfo | null,
+  provider: StorageProvider = 'supabase',
 ): {
   isDirect: boolean;
   chunkCount: number;
@@ -71,6 +73,15 @@ export function computeChunkPlan(
   planReason: string;
 } {
   const safeBytes = Math.max(0, archiveBytes);
+  if (provider === 'mega') {
+    return {
+      isDirect: true,
+      chunkCount: 1,
+      chunkSizeBytes: safeBytes,
+      chunkSizes: [safeBytes],
+      planReason: `Single direct upload to MEGA (${formatBytesToMb(safeBytes)}, no chunk splitting).`,
+    };
+  }
   if (safeBytes <= DIRECT_UPLOAD_THRESHOLD_BYTES) {
     return {
       isDirect: true,
@@ -117,7 +128,10 @@ export function computeChunkPlan(
  */
 export async function analyzeUploadFiles(
   files: { path: string; file: File }[],
+  options?: { provider?: StorageProvider },
 ): Promise<UploadFilesAnalysis> {
+  const provider = options?.provider ?? 'supabase';
+  const skipSingleFileLimit = provider === 'mega';
   const configEntry = files.find((f) => f.path === 'ap-cloud.json');
   let customIgnores: string[] = [];
   if (configEntry) {
@@ -154,7 +168,7 @@ export async function analyzeUploadFiles(
     if (!largestFile || size > largestFile.size) {
       largestFile = { path: f.path, size };
     }
-    if (size > STORAGE_SINGLE_OBJECT_LIMIT_BYTES) {
+    if (!skipSingleFileLimit && size > STORAGE_SINGLE_OBJECT_LIMIT_BYTES) {
       oversizedFiles.push({ path: f.path, size });
     }
   }
@@ -164,9 +178,11 @@ export async function analyzeUploadFiles(
   }
 
   const estimatedChunkCount =
-    rawBytes <= DIRECT_UPLOAD_THRESHOLD_BYTES
+    provider === 'mega'
       ? 1
-      : Math.max(2, Math.ceil(rawBytes / SAFE_CHUNK_CEILING_BYTES));
+      : rawBytes <= DIRECT_UPLOAD_THRESHOLD_BYTES
+        ? 1
+        : Math.max(2, Math.ceil(rawBytes / SAFE_CHUNK_CEILING_BYTES));
 
   return {
     validFiles,
@@ -201,15 +217,17 @@ export function formatOversizedFilesError(oversizedFiles: FileSizeInfo[]): strin
 export async function prepareUploadArchive(
   files: { path: string; file: File }[],
   options?: {
+    provider?: StorageProvider;
     analysis?: UploadFilesAnalysis;
     onProgress?: (progress: ArchivePrepareProgress) => void;
     signal?: AbortSignal;
     timeoutMs?: number;
   },
 ): Promise<PreparedUploadArchive> {
-  const analysis = options?.analysis ?? (await analyzeUploadFiles(files));
+  const provider = options?.provider ?? 'supabase';
+  const analysis = options?.analysis ?? (await analyzeUploadFiles(files, { provider }));
 
-  if (analysis.oversizedFiles.length > 0) {
+  if (provider !== 'mega' && analysis.oversizedFiles.length > 0) {
     throw new Error(formatOversizedFilesError(analysis.oversizedFiles));
   }
 
@@ -224,9 +242,11 @@ export async function prepareUploadArchive(
             ? Math.min(100, Math.round((p.processedFiles / p.totalFiles) * 100))
             : 0;
       const estimatedChunks =
-        p.compressedBytes <= DIRECT_UPLOAD_THRESHOLD_BYTES
-          ? analysis.estimatedChunkCount
-          : Math.max(2, Math.ceil(p.compressedBytes / SAFE_CHUNK_CEILING_BYTES));
+        provider === 'mega'
+          ? 1
+          : p.compressedBytes <= DIRECT_UPLOAD_THRESHOLD_BYTES
+            ? analysis.estimatedChunkCount
+            : Math.max(2, Math.ceil(p.compressedBytes / SAFE_CHUNK_CEILING_BYTES));
       options?.onProgress?.({
         ...p,
         percent,
@@ -236,7 +256,7 @@ export async function prepareUploadArchive(
   });
 
   const zipBytes = zipData.byteLength;
-  const plan = computeChunkPlan(zipBytes, rawBytes, analysis.largestFile);
+  const plan = computeChunkPlan(zipBytes, rawBytes, analysis.largestFile, provider);
 
   return {
     validFilesCount: analysis.validFilesCount,

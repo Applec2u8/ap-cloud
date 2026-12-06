@@ -1695,7 +1695,19 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    // ── Mode A: Single-request upload (<= 50 MB, backward compatible) ────────
+    // ── Mode A: Single-request upload (<= 50 MB for Supabase; unrestricted single archive for MEGA) ────────
+    const requestedProviderEarly =
+      url.searchParams.get('storage_provider') ??
+      req.headers.get('x-storage-provider') ??
+      (typeof parsedJsonBody?.storage_provider === 'string'
+        ? parsedJsonBody.storage_provider
+        : '');
+    const effectiveProviderEarly = await resolveCommitStorageProvider(
+      supabase,
+      requestedProviderEarly,
+      'source_zip',
+    );
+    const enforceSupabaseSingleLimit = effectiveProviderEarly !== 'mega';
     let zipBytes: Uint8Array | null = null;
 
     if (contentType.includes('multipart/form-data')) {
@@ -1768,7 +1780,7 @@ Deno.serve(async (req: Request) => {
           uploadedFiles[0].file.type === 'application/x-zip-compressed')
       ) {
         const buf = new Uint8Array(await uploadedFiles[0].file.arrayBuffer());
-        if (buf.byteLength > MAX_UPLOAD_BYTES) {
+        if (enforceSupabaseSingleLimit && buf.byteLength > MAX_UPLOAD_BYTES) {
           return jsonResponse(
             {
               error:
@@ -1787,7 +1799,7 @@ Deno.serve(async (req: Request) => {
           if (!clean) continue;
           const bytes = new Uint8Array(await item.file.arrayBuffer());
           totalSize += bytes.byteLength;
-          if (totalSize > MAX_UPLOAD_BYTES) {
+          if (enforceSupabaseSingleLimit && totalSize > MAX_UPLOAD_BYTES) {
             return jsonResponse(
               {
                 error:
@@ -1824,7 +1836,7 @@ Deno.serve(async (req: Request) => {
               ? decodeBase64(entry.content)
               : encoder.encode(entry.content);
           totalSize += bytes.byteLength;
-          if (totalSize > MAX_UPLOAD_BYTES) {
+          if (enforceSupabaseSingleLimit && totalSize > MAX_UPLOAD_BYTES) {
             return jsonResponse({ error: 'Total upload exceeds 50 MB single-request limit' }, 413);
           }
           zipInput[clean] = bytes;
@@ -1842,7 +1854,7 @@ Deno.serve(async (req: Request) => {
       if (buf.byteLength === 0) {
         return jsonResponse({ error: 'Empty request body' }, 400);
       }
-      if (buf.byteLength > MAX_UPLOAD_BYTES) {
+      if (enforceSupabaseSingleLimit && buf.byteLength > MAX_UPLOAD_BYTES) {
         return jsonResponse(
           {
             error:
@@ -1864,17 +1876,7 @@ Deno.serve(async (req: Request) => {
     const finalMessage = commitMessage || 'Automated direct upload';
 
     // 6. Upload source.zip (MEGA / Google Drive / Supabase repo-storage)
-    const requestedProvider =
-      url.searchParams.get('storage_provider') ??
-      req.headers.get('x-storage-provider') ??
-      (typeof parsedJsonBody?.storage_provider === 'string'
-        ? parsedJsonBody.storage_provider
-        : '');
-    const effectiveProvider = await resolveCommitStorageProvider(
-      supabase,
-      requestedProvider,
-      'source_zip',
-    );
+    const effectiveProvider = effectiveProviderEarly;
     const useMega = effectiveProvider === 'mega';
     const useGoogleDrive = effectiveProvider === 'google_drive';
     const storagePath =

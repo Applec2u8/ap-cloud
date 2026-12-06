@@ -27,9 +27,9 @@ import {
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type, x-download-token, x-action',
+  'Access-Control-Allow-Headers': 'Authorization, apikey, Content-Type, x-download-token, x-action, x-storage-provider',
   'Access-Control-Expose-Headers':
-    'Content-Disposition, Content-Length, X-Commit-Hash, X-AP-Commit-Hash, X-AP-Storage-Mode, X-AP-Chunk-Count, X-AP-Archive-Size, X-AP-File-Count, X-AP-Added-Count, X-AP-Modified-Count, X-AP-Unchanged-Count, X-AP-Private-Filtered, X-AP-Has-Index, X-AP-Action, X-AP-Commit-Count, X-AP-File-Path, X-AP-Origin-Commit',
+    'Content-Disposition, Content-Length, X-Commit-Hash, X-AP-Commit-Hash, X-AP-Storage-Mode, X-AP-Storage-Provider, X-AP-Chunk-Count, X-AP-Archive-Size, X-AP-File-Count, X-AP-Added-Count, X-AP-Modified-Count, X-AP-Unchanged-Count, X-AP-Private-Filtered, X-AP-Has-Index, X-AP-Action, X-AP-Commit-Count, X-AP-File-Path, X-AP-Origin-Commit',
 };
 
 function sanitizeRequestedPath(rawPath: string): string | null {
@@ -284,6 +284,7 @@ Deno.serve(async (req: Request) => {
         {
           'X-AP-Action': 'restore',
           'X-AP-Commit-Count': String(list.length),
+          'X-AP-Storage-Provider': sanitizeHeaderValue(list[0]?.storage_provider ?? 'supabase'),
         },
       );
     }
@@ -553,6 +554,7 @@ Deno.serve(async (req: Request) => {
           'X-AP-Action': 'index',
           'X-Commit-Hash': commitRow.commit_hash,
           'X-AP-Commit-Hash': commitRow.commit_hash,
+          'X-AP-Storage-Provider': sanitizeHeaderValue(commitRow.storage_provider ?? 'supabase'),
           'X-AP-Has-Index': parsedIdx ? 'true' : 'false',
           'X-AP-File-Count': String(allFiles.length),
         },
@@ -606,6 +608,7 @@ Deno.serve(async (req: Request) => {
         'X-Commit-Hash': sanitizeHeaderValue(commitRow.commit_hash),
         'X-AP-Commit-Hash': sanitizeHeaderValue(commitRow.commit_hash),
         'X-AP-Action': 'file',
+        'X-AP-Storage-Provider': sanitizeHeaderValue(commitRow.storage_provider ?? 'supabase'),
         'X-AP-File-Path': sanitizeHeaderValue(cleanPath),
         'X-AP-Origin-Commit': sanitizeHeaderValue(targetCommitHash),
       };
@@ -879,6 +882,7 @@ Deno.serve(async (req: Request) => {
       'X-Commit-Hash': sanitizeHeaderValue(commitRow.commit_hash),
       'X-AP-Commit-Hash': sanitizeHeaderValue(commitRow.commit_hash),
       'X-AP-Storage-Mode': sanitizeHeaderValue(hasIndex ? indexStorageMode : chunkedStream ? 'chunked' : 'legacy'),
+      'X-AP-Storage-Provider': sanitizeHeaderValue(commitRow.storage_provider ?? 'supabase'),
       'X-AP-Chunk-Count': sanitizeHeaderValue(indexChunkCount),
       'X-AP-Archive-Size': String(contentLength),
       'X-AP-Private-Filtered': hasPrivate ? 'true' : 'false',

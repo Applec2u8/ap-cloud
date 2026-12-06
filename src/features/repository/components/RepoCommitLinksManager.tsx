@@ -588,7 +588,7 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
                             <span className="text-blue-600 dark:text-blue-400 font-semibold">Request Headers:</span> Authorization: Bearer &lt;apdl_...&gt; | x-download-token: &lt;apdl_...&gt; | apikey | Content-Type | x-action: restore | index | file
                           </div>
                           <div className="text-emerald-700 dark:text-emerald-300">
-                            <span className="text-emerald-600 dark:text-emerald-400 font-semibold">Response Headers:</span> Content-Type (application/zip | application/json | application/octet-stream) · Content-Disposition · Content-Length · X-Commit-Hash · X-AP-Commit-Hash · X-AP-Storage-Mode · X-AP-Chunk-Count · X-AP-Archive-Size · X-AP-Private-Filtered · X-AP-Has-Index · X-AP-Action (restore | index | file) · X-AP-Commit-Count · X-AP-File-Count · X-AP-File-Path · X-AP-Origin-Commit
+                            <span className="text-emerald-600 dark:text-emerald-400 font-semibold">Response Headers:</span> Content-Type (application/zip | application/json | application/octet-stream) · Content-Disposition · Content-Length · X-Commit-Hash · X-AP-Commit-Hash · X-AP-Storage-Mode · X-AP-Storage-Provider (mega | supabase | google_drive) · X-AP-Chunk-Count · X-AP-Archive-Size · X-AP-Private-Filtered · X-AP-Has-Index · X-AP-Action (restore | index | file) · X-AP-Commit-Count · X-AP-File-Count · X-AP-File-Path · X-AP-Origin-Commit
                           </div>
                         </div>
                       </div>
@@ -907,7 +907,7 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
                     </p>
                     <div className="rounded-md border border-border/70 bg-muted/60 dark:bg-[#0d1117] p-2.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-300 space-y-0.5 overflow-x-auto">
                       <div>X-AP-Upload-Status: chunk-received | committed | aborted · X-AP-Commit-Hash / X-Commit-Hash</div>
-                      <div>X-AP-Storage-Mode: direct | merged | chunked | legacy · X-AP-Chunk-Count · X-AP-Archive-Size</div>
+                      <div>X-AP-Storage-Mode: direct | merged | chunked | legacy · X-AP-Storage-Provider: mega | supabase | google_drive · X-AP-Chunk-Count · X-AP-Archive-Size</div>
                       <div>X-AP-File-Count · X-AP-Added-Count · X-AP-Modified-Count · X-AP-Unchanged-Count · X-AP-Index-Path</div>
                       <div>X-AP-Private-Filtered: true | false · X-AP-Has-Index: true | false · X-AP-Action: restore | index | file · X-AP-Commit-Count</div>
                       <div>Content-Disposition · Content-Length · X-AP-File-Path · X-AP-Origin-Commit</div>

@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useRepo } from '@/context/RepoContext';
 import Breadcrumbs from '@/features/repository/components/Breadcrumbs';
@@ -31,6 +31,15 @@ function getLanguage(filename: string): string {
 function isImage(filename: string): boolean {
   return ['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'bmp']
     .includes(filename.split('.').pop()?.toLowerCase() ?? '');
+}
+
+const VIDEO_EXTENSIONS = new Set([
+  'mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v', 'wmv', 'flv',
+  '3gp', '3g2', 'mpeg', 'mpg', 'ts', 'mts', 'm2ts', 'ogv', 'vob', 'rmvb', 'asf',
+]);
+
+function isVideoFile(filename: string): boolean {
+  return VIDEO_EXTENSIONS.has(filename.split('.').pop()?.toLowerCase() ?? '');
 }
 
 const BlobPage: React.FC = () => {
@@ -77,11 +86,12 @@ const BlobPage: React.FC = () => {
 
   const file = useMemo(() => files.find(f => f.path === filePath), [files, filePath]);
   const isPrivateFile = !getEffectiveVisibility(filePath, visibilityMap);
+  const isVideo = isVideoFile(filePath);
 
   useEffect(() => {
     const targetCommit = activeCommit ?? commits[0];
     if (!repoInfo || !targetCommit || !file || file.content !== undefined) return;
-    if (!isAdmin && isPrivateFile) return;
+    if (isVideo || (!isAdmin && isPrivateFile)) return;
 
     let cancelled = false;
     setLoadingBlob(true);
@@ -99,7 +109,7 @@ const BlobPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [repoInfo, activeCommit, commits, file, filePath, isAdmin, isPrivateFile, ensureFileContent]);
+  }, [repoInfo, activeCommit, commits, file, filePath, isAdmin, isPrivateFile, isVideo, ensureFileContent]);
 
   const content = useMemo(() => {
     if (!file?.content || isImage(filePath)) return null;
@@ -296,7 +306,17 @@ const BlobPage: React.FC = () => {
               </div>
 
               {/* File content */}
-              {!file && !loadingFiles ? (
+              {isVideo ? (
+                <div className="flex flex-col items-center justify-center py-14 px-6 text-center gap-2.5">
+                  <AlertCircle className="h-7 w-7 text-amber-500" />
+                  <p className="text-sm font-semibold text-foreground">
+                    ปิดการเปิดดูไฟล์วิดีโอบนหน้าเว็บชั่วคราว
+                  </p>
+                  <p className="text-xs text-muted-foreground max-w-md">
+                    ไฟล์วิดีโอทุกนามสกุล (.mp4, .mov, .webm, .mkv, .avi ฯลฯ) ไม่สามารถสตรีมโดยตรงจากไฟล์บีบอัดได้ จึงปิดการพรีวิวเพื่อป้องกันเบราว์เซอร์ค้าง
+                  </p>
+                </div>
+              ) : !file && !loadingFiles ? (
                 <div className="flex items-center justify-center py-16 text-muted-foreground text-sm gap-2">
                   <AlertCircle className="h-5 w-5 text-red-400" />
                   File not found: <code className="font-mono text-xs bg-muted px-1.5 py-0.5 rounded">{filePath}</code>

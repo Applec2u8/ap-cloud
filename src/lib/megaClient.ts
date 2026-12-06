@@ -40,23 +40,20 @@ export async function fetchMegaStatus(): Promise<MegaStatusResult | null> {
   }
 }
 
-function uploadWithXhr(options: {
+function uploadWithXhrOnce(options: {
   url: string;
   token: string;
-  data: Uint8Array | Blob;
+  blob: Blob;
   headers: Record<string, string>;
   onProgress?: (percent: number, loaded: number, total: number) => void;
   signal?: AbortSignal;
-}): Promise<string> {
-  const { url, token, data, headers, onProgress, signal } = options;
-  const blob =
-    data instanceof Blob
-      ? data
-      : new Blob([data as unknown as BlobPart], { type: 'application/octet-stream' });
+}): Promise<{ status: number; body: string }> {
+  const { url, token, blob, headers, onProgress, signal } = options;
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url);
+    xhr.timeout = 15 * 60 * 1000;
     xhr.setRequestHeader('apikey', ANON_KEY);
     xhr.setRequestHeader('Authorization', `Bearer ${token}`);
     for (const [k, v] of Object.entries(headers)) {
@@ -83,11 +80,12 @@ function uploadWithXhr(options: {
 
     xhr.onload = () => {
       signal?.removeEventListener('abort', onAbort);
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(xhr.responseText);
-      } else {
-        reject(new Error(xhr.responseText || `MEGA upload failed (${xhr.status})`));
-      }
+      resolve({ status: xhr.status, body: xhr.responseText });
+    };
+
+    xhr.ontimeout = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error('MEGA upload timed out while waiting for server response'));
     };
 
     xhr.onerror = () => {
@@ -97,6 +95,56 @@ function uploadWithXhr(options: {
 
     xhr.send(blob);
   });
+}
+
+async function uploadWithXhr(options: {
+  url: string;
+  token: string;
+  data: Uint8Array | Blob;
+  headers: Record<string, string>;
+  onProgress?: (percent: number, loaded: number, total: number) => void;
+  signal?: AbortSignal;
+}): Promise<string> {
+  const { url, token, data, headers, onProgress, signal } = options;
+  const blob =
+    data instanceof Blob
+      ? data
+      : new Blob([data as unknown as BlobPart], { type: 'application/octet-stream' });
+
+  const maxAttempts = 2;
+  let lastError: Error | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await uploadWithXhrOnce({ url, token, blob, headers, onProgress, signal });
+      if (res.status >= 200 && res.status < 300) {
+        return res.body;
+      }
+      const isTransientGateway = res.status === 502 || res.status === 503 || res.status === 504;
+      const err = new Error(res.body || `MEGA upload failed (${res.status})`);
+      if (!isTransientGateway || attempt === maxAttempts) {
+        throw err;
+      }
+      lastError = err;
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      const isNetworkOrTimeout = /network error|timed out/i.test(msg);
+      if (!isNetworkOrTimeout || attempt === maxAttempts) {
+        throw err instanceof Error ? err : new Error(msg);
+      }
+      lastError = err instanceof Error ? err : new Error(msg);
+    }
+
+    if (signal?.aborted) {
+      throw new DOMException('Upload cancelled by user', 'AbortError');
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+
+  throw lastError ?? new Error('MEGA upload failed');
 }
 
 export async function uploadCommitToMega(params: {
