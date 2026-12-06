@@ -1,22 +1,25 @@
 import React, { useEffect, useRef } from 'react';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
-import AdminPage from './pages/AdminPage';
-import DownloadPage from './pages/DownloadPage';
-import DirectDownloadPage from './pages/DirectDownloadPage';
-import LatestVersionPage from './pages/LatestVersionPage';
-import NotFoundPage from './pages/NotFoundPage';
-import PublicPage from './pages/PublicPage';
-import RepositoryPage from './pages/RepositoryPage';
-import TreePage from './pages/TreePage';
-import BlobPage from './pages/BlobPage';
-import SettingsPage from './pages/SettingsPage';
-import ReleasesPage from './pages/ReleasesPage';
-import LinksPage from './pages/LinksPage';
-import RepoDownloadPage from './pages/RepoDownloadPage';
-import { RepoProvider } from './context/RepoContext';
-import { UploadProvider } from './context/UploadContext';
-import BackgroundUploadWidget from './components/BackgroundUploadWidget';
-import { ensureDeviceTokenRegistered } from './lib/deviceToken';
+import { AdminPage } from '@/features/admin';
+import {
+  DownloadPage,
+  DirectDownloadPage,
+  LatestVersionPage,
+  ReleasesPage,
+} from '@/features/releases';
+import { NotFoundPage, PublicPage } from '@/features/public';
+import {
+  RepositoryPage,
+  TreePage,
+  BlobPage,
+  RepoDownloadPage,
+} from '@/features/repository';
+import { SettingsPage } from '@/features/settings';
+import { LinksPage } from '@/features/links';
+import { RepoProvider } from '@/context/RepoContext';
+import { UploadProvider } from '@/context/UploadContext';
+import { BackgroundUploadWidget } from '@/features/upload';
+import { ensureDeviceTokenRegistered } from '@/lib/deviceToken';
 
 /**
  * Centralizes device_token verification & synchronization once per app session

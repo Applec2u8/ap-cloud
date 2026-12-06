@@ -7,7 +7,7 @@
    ============================================================ */
 @layer base {
   :root {
-    --background: 0 0% 100%;
+    --background: 210 25% 97%;
     --foreground: 222 47% 11%;
     --card: 0 0% 100%;
     --card-foreground: 222 47% 11%;
@@ -15,22 +15,22 @@
     --popover-foreground: 222 47% 11%;
     --primary: 221 83% 53%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 210 40% 96.1%;
+    --secondary: 210 25% 94%;
     --secondary-foreground: 222 47% 11%;
-    --muted: 210 40% 96.1%;
-    --muted-foreground: 215 16% 47%;
-    --accent: 210 40% 96.1%;
+    --muted: 210 25% 94%;
+    --muted-foreground: 215 18% 42%;
+    --accent: 213 30% 93%;
     --accent-foreground: 222 47% 11%;
     --destructive: 0 84.2% 60.2%;
     --destructive-foreground: 210 40% 98%;
-    --border: 214.3 31.8% 91.4%;
-    --input: 214.3 31.8% 91.4%;
+    --border: 214 24% 87%;
+    --input: 0 0% 100%;
     --ring: 221.2 83.2% 53.3%;
     --radius: 0.75rem;
 
     /* Custom tokens */
     --gradient-primary: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
-    --gradient-glow: linear-gradient(135deg, #f8fafc 0%, #f1f5f9 100%);
+    --gradient-glow: radial-gradient(ellipse at top, #ffffff 0%, #f4f7fb 55%, #edf1f7 100%);
   }
 
   .dark {
@@ -456,10 +456,30 @@
   background: hsl(var(--muted) / 0.4);
 }
 
+@keyframes apBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes apModalIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 @keyframes apSheetSlideUp {
   from {
     transform: translateY(100%);
-    opacity: 0.7;
+    opacity: 0.5;
   }
   to {
     transform: translateY(0);
@@ -467,7 +487,61 @@
   }
 }
 
+@keyframes apFadeInUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes apPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ap-backdrop-in {
+  animation: apBackdropIn 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.ap-modal-in {
+  animation: apModalIn 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
 .ap-sheet-slide-up {
-  animation: apSheetSlideUp 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: apSheetSlideUp 280ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (min-width: 640px) {
+  .ap-sheet-slide-up {
+    animation: apModalIn 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+}
+
+.ap-fade-in-up {
+  animation: apFadeInUp 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.ap-pop-in {
+  animation: apPopIn 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ap-backdrop-in,
+  .ap-modal-in,
+  .ap-sheet-slide-up,
+  .ap-fade-in-up,
+  .ap-pop-in {
+    animation: none !important;
+  }
 }
 
