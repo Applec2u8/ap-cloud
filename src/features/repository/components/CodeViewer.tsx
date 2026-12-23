@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import type { RepoFile } from './FileExplorer';
+import { decodeTextBytes } from '@/lib/textDecoder';
 
 function getLanguage(filename: string): string {
   const ext = filename.split('.').pop()?.toLowerCase() ?? '';
@@ -44,7 +45,7 @@ const CodeViewer: React.FC<CodeViewerProps> = ({ file, onClose }) => {
   const content = useMemo(() => {
     if (binary || !file.content) return null;
     try {
-      return new TextDecoder('utf-8').decode(file.content);
+      return decodeTextBytes(file.content);
     } catch {
       return '(Unable to decode file content)';
     }

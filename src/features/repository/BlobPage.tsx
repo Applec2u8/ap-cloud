@@ -3,6 +3,7 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useRepo } from '@/context/RepoContext';
 import Breadcrumbs from '@/features/repository/components/Breadcrumbs';
 import ThemeSwitcher from '@/components/common/ThemeSwitcher';
+import { decodeTextBytes } from '@/lib/textDecoder';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
@@ -113,7 +114,7 @@ const BlobPage: React.FC = () => {
 
   const content = useMemo(() => {
     if (!file?.content || isImage(filePath)) return null;
-    try { return new TextDecoder('utf-8').decode(file.content); }
+    try { return decodeTextBytes(file.content); }
     catch { return '(Unable to decode file content)'; }
   }, [file, filePath]);
 

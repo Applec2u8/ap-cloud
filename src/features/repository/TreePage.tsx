@@ -1,9 +1,10 @@
-﻿import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useRepo } from '@/context/RepoContext';
 import FileExplorer from '@/features/repository/components/FileExplorer';
 import Breadcrumbs from '@/features/repository/components/Breadcrumbs';
 import ThemeSwitcher from '@/components/common/ThemeSwitcher';
+import { decodeTextBytes } from '@/lib/textDecoder';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import ReactMarkdown from 'react-markdown';
@@ -68,7 +69,7 @@ const TreePage: React.FC = () => {
       : f.path.toLowerCase();
     return name === 'readme.md';
   });
-  const readmeContent = readme?.content ? new TextDecoder().decode(readme.content) : null;
+  const readmeContent = readme?.content ? decodeTextBytes(readme.content) : null;
 
   return (
     <div className="flex min-h-screen flex-col bg-background text-foreground">

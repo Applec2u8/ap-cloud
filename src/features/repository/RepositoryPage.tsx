@@ -3,6 +3,7 @@ import { useParams, Link } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
+import { decodeTextBytes } from '@/lib/textDecoder';
 import ThemeSwitcher from '@/components/common/ThemeSwitcher';
 import QuickSetup from '@/features/repository/components/QuickSetup';
 import ManualUpload from '@/features/upload/components/ManualUpload';
@@ -374,7 +375,7 @@ const RepositoryPage: React.FC = () => {
     if (cached !== undefined) return cached;
     const file = files.find(f => f.path === path);
     if (!file?.content) return '';
-    const decoded = new TextDecoder().decode(file.content);
+    const decoded = decodeTextBytes(file.content);
     decodedMdCache.current.set(path, decoded);
     return decoded;
   }, [files]);
