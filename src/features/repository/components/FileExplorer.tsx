@@ -1,24 +1,10 @@
 import React, { useMemo, useState, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Folder, FolderOpen, ChevronRight, Eye, EyeOff, Loader2, Lock } from 'lucide-react';
+import { FileTypeIcon } from '@/components/common/FileTypeIcon';
 import type { RepoFile } from '@/context/RepoContext';
 import type { VisibilityMap } from '@/hooks/useFileVisibility';
 import { getEffectiveVisibility } from '@/hooks/useFileVisibility';
-
-// ── File icon map ─────────────────────────────────────────────────────
-const FILE_ICON_MAP: Record<string, string> = {
-  ts: '🔷', tsx: '🔷', js: '🟨', jsx: '🟨',
-  json: '📋', md: '📝', html: '🌐', css: '🎨',
-  scss: '🎨', svg: '🖼️', png: '🖼️', jpg: '🖼️',
-  jpeg: '🖼️', gif: '🖼️', webp: '🖼️',
-  env: '🔒', gitignore: '🚫', sql: '🗄️',
-  sh: '⚙️', yml: '⚙️', yaml: '⚙️', toml: '⚙️',
-  lock: '🔒', zip: '📦', txt: '📄', rs: '🦀',
-  py: '🐍', go: '🐹', rb: '💎', php: '🐘',
-  java: '☕', kt: '🎯', swift: '🍎', c: '🔵', cpp: '🔵',
-  mp4: '🎬', mov: '🎬', webm: '🎬', mkv: '🎬', avi: '🎬',
-  m4v: '🎬', wmv: '🎬', flv: '🎬', '3gp': '🎬', ogv: '🎬',
-};
 
 const VIDEO_EXTENSIONS = new Set([
   'mp4', 'mov', 'webm', 'mkv', 'avi', 'm4v', 'wmv', 'flv',
@@ -28,11 +14,6 @@ const VIDEO_EXTENSIONS = new Set([
 function isVideoFile(name: string): boolean {
   const ext = name.split('.').pop()?.toLowerCase() ?? '';
   return VIDEO_EXTENSIONS.has(ext);
-}
-
-function fileIcon(name: string): string {
-  const ext = name.split('.').pop()?.toLowerCase() ?? '';
-  return FILE_ICON_MAP[ext] ?? '📄';
 }
 
 // ── Tree building ──────────────────────────────────────────────────────
@@ -322,7 +303,7 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
               : undefined
         }
       >
-        <span className="text-[13px] flex-shrink-0 leading-none">{fileIcon(node.name)}</span>
+        <FileTypeIcon filename={node.name} className="h-3.5 w-3.5 flex-shrink-0" />
         <span className={`whitespace-nowrap sm:truncate transition-colors ${isActive ? '' : (!isPrivateForUser && !isVideo ? 'group-hover:text-blue-300' : '')}`}>
           {node.name}
         </span>

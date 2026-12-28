@@ -1,8 +1,9 @@
 import React, { useMemo, useState, useRef, useEffect, useCallback } from 'react';
 import {
-  ZoomIn, ZoomOut, RotateCcw, Folder, FileText, GitCommit, Lock,
+  ZoomIn, ZoomOut, RotateCcw, Folder, GitCommit, Lock,
   HardDrive, Layers, Hash, Search, Eye, Plus, Pencil, CheckCircle2, X,
 } from 'lucide-react';
+import { FileTypeIcon } from '@/components/common/FileTypeIcon';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import type { CommitFileIndex, CommitFileIndexEntry } from '@/lib/fileIndex';
@@ -63,7 +64,10 @@ const STATUS_STYLE: Record<
 const InspectorDetails: React.FC<{ file: CommitFileIndexEntry }> = ({ file }) => (
   <div className="flex flex-col gap-2.5 text-xs">
     <div className="rounded-lg border border-border/60 bg-background/60 p-3">
-      <p className="font-semibold text-sm break-all">{file.file_name}</p>
+      <div className="flex items-center gap-2 min-w-0">
+        <FileTypeIcon filename={file.file_name} className="h-4 w-4" />
+        <p className="font-semibold text-sm break-all">{file.file_name}</p>
+      </div>
       <p className="font-mono text-[11px] text-muted-foreground break-all mt-0.5">
         {file.path}
       </p>
@@ -706,7 +710,7 @@ const FileIndexMap: React.FC<FileIndexMapProps> = ({
                             >
                               <div className="flex items-center gap-1.5 min-w-0">
                                 <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${st.dot}`} />
-                                <FileText className="h-3 w-3 text-muted-foreground shrink-0" />
+                                <FileTypeIcon filename={entry.file_name} className="h-3.5 w-3.5" />
                                 <span className="text-[11px] font-medium truncate" title={entry.path}>
                                   {entry.file_name}
                                 </span>

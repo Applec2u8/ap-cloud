@@ -5,6 +5,7 @@ import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import type { RepoFile } from './FileExplorer';
 import { decodeTextBytes } from '@/lib/textDecoder';
+import { FileTypeIcon } from '@/components/common/FileTypeIcon';
 
 function getLanguage(filename: string): string {
   const ext = filename.split('.').pop()?.toLowerCase() ?? '';
@@ -74,6 +75,7 @@ const CodeViewer: React.FC<CodeViewerProps> = ({ file, onClose }) => {
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/8 bg-[#161b22] flex-shrink-0">
           <div className="flex items-center gap-2 min-w-0">
+            <FileTypeIcon filename={filename} className="h-4 w-4" />
             <span className="text-sm font-mono text-[#7ee787] truncate">{file.path}</span>
             <span className="text-xs text-muted-foreground flex-shrink-0">
               ({((file.content?.length ?? file.size ?? 0) / 1024).toFixed(1)} KB)

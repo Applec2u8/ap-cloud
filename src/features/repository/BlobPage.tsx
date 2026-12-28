@@ -11,8 +11,9 @@ import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
-  ArrowLeft, Copy, Check, Loader2, AlertCircle, Download, FileText, Tag, Settings, Link as LinkIcon, Lock,
+  ArrowLeft, Copy, Check, Loader2, AlertCircle, Download, Tag, Settings, Link as LinkIcon, Lock,
 } from 'lucide-react';
+import { FileTypeIcon } from '@/components/common/FileTypeIcon';
 import { useAdmin } from '@/hooks/useAdmin';
 import { useFileVisibility, getEffectiveVisibility } from '@/hooks/useFileVisibility';
 
@@ -279,7 +280,7 @@ const BlobPage: React.FC = () => {
               {/* File meta bar */}
               <div className="px-4 py-2.5 border-b border-border/40 bg-muted/20 flex items-center justify-between gap-4 flex-wrap">
                 <div className="flex items-center gap-3 text-xs text-muted-foreground">
-                  <FileText className="h-3.5 w-3.5" />
+                  <FileTypeIcon filename={filename} className="h-3.5 w-3.5" />
                   {!isImage(filename) && <span>{lines} lines</span>}
                   <span>{sizeKb} KB</span>
                   <Badge variant="outline" className="text-[10px] font-mono">{lang}</Badge>

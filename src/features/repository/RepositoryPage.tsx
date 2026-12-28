@@ -18,8 +18,9 @@ import { parseUA } from '@/lib/uaParser';
 import {
   GitBranch, Copy, Clock, CheckCircle2, Code, BookOpen,
   ArrowLeft, ChevronDown, GitCommit, History, Download,
-  Loader2, FolderOpen, AlertCircle, RefreshCw, Settings, Tag, LinkIcon, FileText, Trash2, Network, X
+  Loader2, FolderOpen, AlertCircle, RefreshCw, Settings, Tag, LinkIcon, Trash2, Network, X
 } from 'lucide-react';
+import { FileTypeIcon } from '@/components/common/FileTypeIcon';
 import { useAdmin } from '@/hooks/useAdmin';
 import { useFileVisibility } from '@/hooks/useFileVisibility';
 import { downloadFilteredZip } from '@/lib/downloadFilteredZip';
@@ -691,7 +692,7 @@ const RepositoryPage: React.FC = () => {
                                   />
                                   {isReadme
                                     ? <BookOpen className="h-4 w-4 text-blue-400 flex-shrink-0" />
-                                    : <FileText className="h-4 w-4 text-muted-foreground flex-shrink-0" />
+                                    : <FileTypeIcon filename={filename} className="h-4 w-4 flex-shrink-0" />
                                   }
                                   <div className="flex flex-col min-w-0">
                                     <span className="font-semibold text-sm">{filename}</span>
