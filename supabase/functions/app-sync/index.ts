@@ -268,20 +268,15 @@ serve(async (req: Request) => {
       });
     }
 
-    // ── 5. Logout (Revoke Session & Pending Handshakes) ──────────────────────
+    // ── 5. Logout (Revoke App Handshakes Only — keep Web Session intact) ────
     if (req.method === 'POST' && action === 'logout') {
       const { user, errorResponse } = await requireAuth(req);
       if (errorResponse || !user) return errorResponse!;
-
-      const authHeader = req.headers.get('Authorization') ?? req.headers.get('authorization') ?? '';
-      const jwt = authHeader.replace(/^Bearer\s+/i, '').trim();
 
       await supabaseAdmin
         .from('app_auth_handshakes')
         .delete()
         .eq('user_id', user.id);
-
-      await supabaseAdmin.auth.admin.signOut(jwt).catch(() => undefined);
 
       return jsonResponse({ success: true });
     }

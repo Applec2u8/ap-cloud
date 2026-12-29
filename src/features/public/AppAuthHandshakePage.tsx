@@ -16,8 +16,10 @@ import {
   Copy,
   KeyRound,
   Loader2,
+  LogIn,
   LogOut,
   ShieldCheck,
+  User,
 } from 'lucide-react';
 
 const ANON_KEY = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string;
@@ -39,12 +41,33 @@ function isSafeAppRedirectUri(raw: string | null): boolean {
   }
 }
 
+function maskEmail(email?: string | null): string {
+  const clean = (email ?? '').trim();
+  if (!clean) return '';
+  const atIdx = clean.indexOf('@');
+  if (atIdx <= 0) return '***';
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  if (local.length <= 1) return `*@${domain}`;
+  if (local.length === 2) return `${local[0]}*@${domain}`;
+  return `${local[0]}***${local[local.length - 1]}@${domain}`;
+}
+
+function isTokenNearExpiry(session: Session, bufferSeconds = 60): boolean {
+  if (!session.expires_at) return false;
+  return session.expires_at * 1000 <= Date.now() + bufferSeconds * 1000;
+}
+
 const AppAuthHandshakePage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const stateParam = (searchParams.get('state') ?? '').trim();
   const redirectUri = (searchParams.get('redirect_uri') ?? '').trim();
 
   const [session, setSession] = useState<Session | null | false>(null);
+  const [username, setUsername] = useState<string | null>(null);
+  const [displayName, setDisplayName] = useState<string | null>(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
+
   const [authorizing, setAuthorizing] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -58,16 +81,40 @@ const AppAuthHandshakePage: React.FC = () => {
     document.title = 'Connect AP Save Sync — AP-Cloud';
     let cancelled = false;
 
-    supabase.auth.getSession().then(({ data }) => {
-      if (!cancelled) setSession(data.session ?? false);
-    });
+    const hydrateSession = async () => {
+      const { data } = await supabase.auth.getSession();
+      if (cancelled) return;
+      let activeSession = data.session;
+
+      if (activeSession && isTokenNearExpiry(activeSession, 90)) {
+        const { data: refreshed, error: refErr } = await supabase.auth.refreshSession();
+        if (cancelled) return;
+        if (refErr || !refreshed.session) {
+          await supabase.auth.signOut().catch(() => undefined);
+          setSession(false);
+          setSessionExpired(true);
+          return;
+        }
+        activeSession = refreshed.session;
+      }
+
+      setSession(activeSession ?? false);
+      setSessionExpired(false);
+    };
+
+    void hydrateSession();
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       if (!cancelled) {
         setSession(nextSession ?? false);
-        if (!nextSession) {
+        if (nextSession) {
+          setSessionExpired(false);
+          setError(null);
+        } else {
           setPairCode(null);
           setExpiresAt(null);
+          setUsername(null);
+          setDisplayName(null);
         }
       }
     });
@@ -78,28 +125,83 @@ const AppAuthHandshakePage: React.FC = () => {
     };
   }, []);
 
+  // Fetch username & display_name from profiles (never expose raw email)
+  useEffect(() => {
+    let cancelled = false;
+    if (!session || !session.user?.id) return;
+
+    supabase
+      .from('profiles')
+      .select('username, display_name')
+      .eq('id', session.user.id)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (cancelled) return;
+        const row = data as { username?: string | null; display_name?: string | null } | null;
+        const meta = session.user.user_metadata as
+          | { username?: string; display_name?: string }
+          | undefined;
+        setUsername(row?.username ?? meta?.username ?? null);
+        setDisplayName(row?.display_name ?? meta?.display_name ?? null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [session]);
+
+  const callHandshakeCreate = async (activeSession: Session, effectiveState: string) => {
+    return fetch(`${supabaseUrl}/functions/v1/app-sync?action=handshake-create`, {
+      method: 'POST',
+      headers: {
+        apikey: ANON_KEY,
+        Authorization: `Bearer ${activeSession.access_token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        state: effectiveState,
+        refresh_token: activeSession.refresh_token,
+        redirect_uri: redirectUri || null,
+      }),
+    });
+  };
+
   const handleAuthorize = async () => {
     if (!session || authorizing) return;
     setError(null);
     setAuthorizing(true);
 
     try {
-      const effectiveState =
-        stateParam.length >= 8 ? stateParam : crypto.randomUUID();
+      const effectiveState = stateParam.length >= 8 ? stateParam : crypto.randomUUID();
+      let activeSession: Session = session;
 
-      const res = await fetch(`${supabaseUrl}/functions/v1/app-sync?action=handshake-create`, {
-        method: 'POST',
-        headers: {
-          apikey: ANON_KEY,
-          Authorization: `Bearer ${session.access_token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          state: effectiveState,
-          refresh_token: session.refresh_token,
-          redirect_uri: redirectUri || null,
-        }),
-      });
+      // Refresh proactively if token is expired or near expiry
+      if (isTokenNearExpiry(activeSession, 60)) {
+        const { data: refreshed, error: refErr } = await supabase.auth.refreshSession();
+        if (refErr || !refreshed.session) {
+          setSessionExpired(true);
+          throw new Error('เซสชันหมดอายุแล้ว กรุณาเข้าสู่ระบบใหม่อีกครั้ง');
+        }
+        activeSession = refreshed.session;
+        setSession(activeSession);
+      }
+
+      let res = await callHandshakeCreate(activeSession, effectiveState);
+
+      // If server returned 401, attempt one clean refresh & retry
+      if (res.status === 401) {
+        const { data: refreshed, error: refErr } = await supabase.auth.refreshSession();
+        if (!refErr && refreshed.session) {
+          activeSession = refreshed.session;
+          setSession(activeSession);
+          res = await callHandshakeCreate(activeSession, effectiveState);
+        }
+      }
+
+      if (res.status === 401) {
+        setSessionExpired(true);
+        throw new Error('เซสชันหมดอายุหรือไม่ถูกต้อง กรุณากด "เข้าสู่ระบบใหม่" เพื่อรีเฟรชสิทธิ์');
+      }
 
       const data = (await res.json().catch(() => ({}))) as {
         code?: string;
@@ -140,6 +242,8 @@ const AppAuthHandshakePage: React.FC = () => {
     setSigningOut(true);
     try {
       await supabase.auth.signOut();
+      setSessionExpired(false);
+      setError(null);
     } finally {
       setSigningOut(false);
     }
@@ -156,10 +260,17 @@ const AppAuthHandshakePage: React.FC = () => {
   if (!session) {
     return (
       <AuthGate
-        actionHint="Sign in or create an account to connect AP Save Sync"
+        actionHint={
+          sessionExpired
+            ? 'Your session expired — please sign in again to connect AP Save Sync'
+            : 'Sign in or create an account to connect AP Save Sync'
+        }
       />
     );
   }
+
+  const maskedEmail = maskEmail(session.user?.email);
+  const accountTitle = username ? `@${username}` : displayName || maskedEmail || 'Signed-in User';
 
   return (
     <div className="relative flex min-h-screen flex-col items-center justify-center bg-background px-4 py-10 text-foreground">
@@ -180,19 +291,51 @@ const AppAuthHandshakePage: React.FC = () => {
 
         <div className="ap-modal-surface rounded-2xl border border-border p-6 shadow-xl space-y-5">
           <div className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-muted/40 p-3.5">
-            <div className="min-w-0">
-              <p className="text-[11px] text-muted-foreground">Signed in as</p>
-              <p className="text-sm font-semibold truncate">{session.user.email}</p>
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-500/10 text-blue-500">
+                <User className="h-4 w-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[11px] text-muted-foreground">Signed in as</p>
+                <p className="text-sm font-semibold truncate">{accountTitle}</p>
+                {maskedEmail && accountTitle !== maskedEmail && (
+                  <p className="text-[11px] font-mono text-muted-foreground truncate">
+                    {maskedEmail}
+                  </p>
+                )}
+              </div>
             </div>
-            <Badge variant="green" className="shrink-0 text-[10px]">
-              Verified
+            <Badge
+              variant={sessionExpired ? 'amber' : 'green'}
+              className="shrink-0 text-[10px]"
+            >
+              {sessionExpired ? 'Expired' : 'Verified'}
             </Badge>
           </div>
 
           {error && (
-            <Alert variant="error">
-              <AlertTriangle className="h-4 w-4 shrink-0" />
-              <span className="text-xs">{error}</span>
+            <Alert variant="error" className="flex-col items-start gap-2.5">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span className="text-xs leading-relaxed">{error}</span>
+              </div>
+              {sessionExpired && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={signingOut}
+                  onClick={() => void handleSignOut()}
+                  className="h-7 gap-1.5 self-end px-3 text-xs"
+                >
+                  {signingOut ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <LogIn className="h-3.5 w-3.5" />
+                  )}
+                  <span>เข้าสู่ระบบใหม่</span>
+                </Button>
+              )}
             </Alert>
           )}
 
@@ -240,7 +383,7 @@ const AppAuthHandshakePage: React.FC = () => {
 
               <Button
                 type="button"
-                disabled={authorizing}
+                disabled={authorizing || sessionExpired}
                 onClick={() => void handleAuthorize()}
                 className="w-full gap-2"
               >
