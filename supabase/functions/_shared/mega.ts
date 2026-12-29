@@ -594,6 +594,22 @@ export async function downloadMegaBytes(nodeId: string): Promise<Uint8Array> {
 
 // ─── Delete / Rollback / Cleanup ──────────────────────────────────────────────
 
+async function deleteMegaNodeRecursive(node: MegaFileLike): Promise<void> {
+  if (node.directory && Array.isArray(node.children) && node.children.length > 0) {
+    for (const child of [...node.children]) {
+      await deleteMegaNodeRecursive(child);
+    }
+  }
+  await node.delete(true);
+  if (node.nodeId) {
+    for (const [key, cached] of folderCache.entries()) {
+      if (cached.nodeId === node.nodeId || key.startsWith(`${node.nodeId}/`)) {
+        folderCache.delete(key);
+      }
+    }
+  }
+}
+
 export async function deleteMegaNode(nodeId: string): Promise<void> {
   const cleanId = nodeId.trim();
   if (!cleanId) return;
@@ -601,11 +617,5 @@ export async function deleteMegaNode(nodeId: string): Promise<void> {
   const node = await findMegaNodeById(cleanId);
   if (!node) return; // Idempotent: already deleted
 
-  await node.delete(true);
-
-  for (const [key, cached] of folderCache.entries()) {
-    if (cached.nodeId === cleanId || key.startsWith(`${cleanId}/`)) {
-      folderCache.delete(key);
-    }
-  }
+  await deleteMegaNodeRecursive(node);
 }

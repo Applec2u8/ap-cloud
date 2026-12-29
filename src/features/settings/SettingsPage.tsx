@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useRepo } from '@/context/RepoContext';
 import ThemeSwitcher from '@/components/common/ThemeSwitcher';
@@ -23,7 +23,7 @@ const SettingsPage: React.FC = () => {
   const navigate = useNavigate();
 
   const { repoInfo, loadRepo, setRepoInfo } = useRepo();
-  const { isAdmin } = useAdmin();
+  const { isAdmin, isSiteAdmin } = useAdmin(repoInfo ? (repoInfo.owner_id ?? null) : undefined);
 
   // ── Form state ─────────────────────────────────────────────────────────────
   const [name, setName] = useState('');
@@ -157,7 +157,7 @@ const SettingsPage: React.FC = () => {
       // 3. Delete DB record (cascades to commits & releases)
       const { error } = await supabase.from('repositories').delete().eq('id', repoInfo.id);
       if (error) throw error;
-      navigate('/cloud-admin', { replace: true });
+      navigate(isSiteAdmin ? '/cloud-admin' : '/', { replace: true });
     } catch (err: any) {
       setDeleteError(err.message ?? 'Failed to delete repository.');
       setDeleting(false);

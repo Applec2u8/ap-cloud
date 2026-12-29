@@ -1,6 +1,6 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.0';
-import { requireAuth } from '../_shared/auth.ts';
+import { isRepoOwner, requireAuth } from '../_shared/auth.ts';
 import { deleteFileOrFolder, isGoogleDriveConfigured } from '../_shared/gdrive.ts';
 import { deleteMegaNode, isMegaConfigured } from '../_shared/mega.ts';
 
@@ -14,9 +14,9 @@ serve(async (req) => {
     return new Response('ok', { headers: corsHeaders });
   }
 
-  // ── Auth Guard: only authenticated admins may clean up chunks ────────────
-  const { errorResponse } = await requireAuth(req);
-  if (errorResponse) return errorResponse;
+  // ── Auth Guard: only authenticated repo owners may clean up chunks ──────
+  const { user: authUser, errorResponse } = await requireAuth(req);
+  if (errorResponse || !authUser) return errorResponse!;
 
   try {
     const body = await req.json();
@@ -50,6 +50,12 @@ serve(async (req) => {
     }
 
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
+    if (!(await isRepoOwner(supabase, repoId, authUser.id))) {
+      return new Response(JSON.stringify({ error: 'Forbidden — you do not own this repository' }), {
+        status: 403,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
     const BUCKET = 'repo-storage';
 
     // List all files in the commit folder

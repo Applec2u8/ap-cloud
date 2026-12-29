@@ -401,7 +401,11 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
                       title="Delete link"
                       className="flex h-8 w-8 items-center justify-center rounded-full border border-red-400/30 bg-red-500/10 text-red-500 hover:bg-red-500/20 transition disabled:opacity-50"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      {busyType === 'download' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3.5 w-3.5" />
+                      )}
                     </button>
                   </>
                 ) : (
@@ -676,7 +680,11 @@ const RepoCommitLinksManager: React.FC<Props> = ({ repoId, repoName, isAdmin }) 
                       title="Delete link"
                       className="flex h-8 w-8 items-center justify-center rounded-full border border-red-400/30 bg-red-500/10 text-red-500 hover:bg-red-500/20 transition disabled:opacity-50"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      {busyType === 'upload' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3.5 w-3.5" />
+                      )}
                     </button>
                   </>
                 ) : (

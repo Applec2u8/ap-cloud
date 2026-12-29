@@ -1,5 +1,6 @@
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap');
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 
 /* ============================================================
@@ -206,6 +207,19 @@
   [data-theme='liquid-glass'] .glass-panel {
     backdrop-filter: blur(18px);
     -webkit-backdrop-filter: blur(18px);
+  }
+
+  /* Modal surface consistency across Light, Dark, and Liquid Glass */
+  .ap-modal-surface {
+    background-color: hsl(var(--card));
+    color: hsl(var(--card-foreground));
+  }
+
+  [data-theme='liquid-glass'] .ap-modal-surface {
+    background-color: rgba(13, 22, 46, 0.9);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    border-color: rgba(255, 255, 255, 0.18);
   }
 
   /* Gradient text */

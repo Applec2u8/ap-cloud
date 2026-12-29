@@ -57,7 +57,7 @@ const RepositoryPage: React.FC = () => {
     loadingRepo, loadingFiles, repoError, filesError,
     loadRepo, loadCommits, loadFiles, ensureFileContent, clearActiveCommit, setCommits,
   } = useRepo();
-  const { isAdmin } = useAdmin();
+  const { isAdmin, isSiteAdmin } = useAdmin(repoInfo ? (repoInfo.owner_id ?? null) : undefined);
   const { visibilityMap, setVisibility } = useFileVisibility(repoInfo?.id);
 
   const [showQuickSetup, setShowQuickSetup] = useState(false);
@@ -266,10 +266,18 @@ const RepositoryPage: React.FC = () => {
     setDeletingCommitId(commit.id);
     try {
       // 1. Recursively remove ALL archive artifacts from repo-storage, Google Drive, and/or MEGA
-      if (commit.storage_provider === 'mega' && commit.mega_folder_id) {
-        await deleteMegaNodes([commit.mega_folder_id]).catch((err) => {
-          console.warn('MEGA delete warning:', err);
-        });
+      if (commit.storage_provider === 'mega') {
+        const megaTargets = [
+          commit.mega_archive_node_id,
+          commit.mega_index_node_id,
+          commit.mega_manifest_node_id,
+          commit.mega_folder_id,
+        ].filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+        if (megaTargets.length > 0) {
+          await deleteMegaNodes(megaTargets).catch((err) => {
+            console.warn('MEGA delete warning:', err);
+          });
+        }
       }
       if (commit.storage_provider === 'google_drive' && commit.drive_folder_id) {
         await deleteDriveFiles([commit.drive_folder_id]).catch((err) => {
@@ -460,9 +468,9 @@ const RepositoryPage: React.FC = () => {
           <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             <ThemeSwitcher />
             <Button variant="secondary" size="sm" asChild>
-              <Link to="/cloud-admin" className="h-8 gap-1.5 sm:gap-2 rounded-full px-2.5 sm:px-4">
+              <Link to={isSiteAdmin ? '/cloud-admin' : '/'} className="h-8 gap-1.5 sm:gap-2 rounded-full px-2.5 sm:px-4">
                 <ArrowLeft className="h-4 w-4 shrink-0" />
-                <span className="hidden md:inline">Back to Admin</span>
+                <span className="hidden md:inline">{isSiteAdmin ? 'Back to Admin' : 'Dashboard'}</span>
               </Link>
             </Button>
           </div>

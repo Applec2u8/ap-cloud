@@ -1,4 +1,4 @@
-﻿import React, { useEffect } from 'react';
+import React, { useEffect } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { useRepo } from '@/context/RepoContext';
 import { supabaseUrl } from '@/supabaseClient';
@@ -18,7 +18,7 @@ const LinksPage: React.FC = () => {
   const resolvedRepo = repoName ?? 'repo';
 
   const { repoInfo, loadRepo } = useRepo();
-  const { isAdmin } = useAdmin();
+  const { isAdmin, isSiteAdmin } = useAdmin(repoInfo ? (repoInfo.owner_id ?? null) : undefined);
 
   // Load repo into context if not already present
   useEffect(() => {
@@ -64,9 +64,9 @@ const LinksPage: React.FC = () => {
           <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             <ThemeSwitcher />
             <Button variant="secondary" size="sm" asChild>
-              <Link to="/cloud-admin" className="h-8 gap-1.5 sm:gap-2 rounded-full px-2.5 sm:px-4">
+              <Link to={isSiteAdmin ? '/cloud-admin' : '/'} className="h-8 gap-1.5 sm:gap-2 rounded-full px-2.5 sm:px-4">
                 <ArrowLeft className="h-4 w-4 shrink-0" />
-                <span className="hidden md:inline">Back to Admin</span>
+                <span className="hidden md:inline">{isSiteAdmin ? 'Back to Admin' : 'Dashboard'}</span>
               </Link>
             </Button>
           </div>

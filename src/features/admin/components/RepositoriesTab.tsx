@@ -1,5 +1,6 @@
-﻿import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { supabase } from '@/supabaseClient';
+import { useAdmin } from '@/hooks/useAdmin';
 import type { Repository, RepoType } from '@/supabaseClient';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
@@ -215,6 +216,7 @@ function formatMb(bytes: number): string {
 
 // ─── Main RepositoriesTab ─────────────────────────────────────────────────────
 const RepositoriesTab: React.FC = () => {
+  const { userId } = useAdmin();
   const [repositories, setRepositories] = useState<Repository[]>([]);
   const [repoStats, setRepoStats] = useState<Record<string, RepoStorageStats>>({});
   const [loading, setLoading] = useState(true);
@@ -249,7 +251,9 @@ const RepositoriesTab: React.FC = () => {
     if (fetchSeqRef.current !== seq) return;
 
     if (!reposRes.error && reposRes.data) {
-      const repoList = reposRes.data as Repository[];
+      const repoList = (reposRes.data as Repository[]).filter(
+        (r) => !r.owner_id || !userId || r.owner_id === userId,
+      );
       setRepositories(repoList);
 
       const nextStats: Record<string, RepoStorageStats> = {};

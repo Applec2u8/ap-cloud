@@ -20,7 +20,11 @@ export interface StorageRoutingConfig {
   updatedAt: string;
 }
 
-const STORAGE_ROUTING_KEY = 'ap_cloud_storage_routing_v1';
+const STORAGE_ROUTING_KEY_PREFIX = 'ap_cloud_storage_routing_v1';
+
+function getRoutingStorageKey(userId?: string | null): string {
+  return userId ? `${STORAGE_ROUTING_KEY_PREFIX}_${userId}` : STORAGE_ROUTING_KEY_PREFIX;
+}
 
 export const DEFAULT_STORAGE_ROUTING: StorageRoutingConfig = {
   sourceZip: 'google_drive',
@@ -43,10 +47,12 @@ function sanitizeOverride(val: unknown): StorageOverrideMode {
     : 'per_type';
 }
 
-export function getStorageRoutingConfig(): StorageRoutingConfig {
+export function getStorageRoutingConfig(userId?: string | null): StorageRoutingConfig {
   try {
     if (typeof localStorage === 'undefined') return { ...DEFAULT_STORAGE_ROUTING };
-    const raw = localStorage.getItem(STORAGE_ROUTING_KEY);
+    const raw =
+      localStorage.getItem(getRoutingStorageKey(userId)) ??
+      (!userId ? localStorage.getItem(STORAGE_ROUTING_KEY_PREFIX) : null);
     if (!raw) return { ...DEFAULT_STORAGE_ROUTING };
     const parsed = JSON.parse(raw) as Partial<StorageRoutingConfig>;
     return {
@@ -63,8 +69,9 @@ export function getStorageRoutingConfig(): StorageRoutingConfig {
 
 export function saveStorageRoutingConfig(
   next: Partial<StorageRoutingConfig>,
+  userId?: string | null,
 ): StorageRoutingConfig {
-  const current = getStorageRoutingConfig();
+  const current = getStorageRoutingConfig(userId);
   const merged: StorageRoutingConfig = {
     sourceZip: sanitizeProvider(next.sourceZip ?? current.sourceZip, DEFAULT_STORAGE_ROUTING.sourceZip),
     chunkMainFresh: sanitizeProvider(
@@ -78,7 +85,7 @@ export function saveStorageRoutingConfig(
 
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(STORAGE_ROUTING_KEY, JSON.stringify(merged));
+      localStorage.setItem(getRoutingStorageKey(userId), JSON.stringify(merged));
     }
   } catch {
     // ignore localStorage write errors
@@ -92,18 +99,32 @@ export function saveStorageRoutingConfig(
 export async function syncStorageRoutingToDb(config: StorageRoutingConfig): Promise<void> {
   try {
     const { data: sessionData } = await supabase.auth.getSession();
-    if (!sessionData?.session?.access_token) return;
+    const userId = sessionData?.session?.user?.id;
+    if (!sessionData?.session?.access_token || !userId) return;
 
-    await supabase
-      .from('app_access_settings')
+    const { error: userCfgErr } = await supabase
+      .from('user_storage_configs')
       .upsert(
         {
-          id: 'default',
+          user_id: userId,
           storage_routing: config,
           updated_at: new Date().toISOString(),
         },
-        { onConflict: 'id' },
+        { onConflict: 'user_id' },
       );
+
+    if (userCfgErr) {
+      await supabase
+        .from('app_access_settings')
+        .upsert(
+          {
+            id: 'default',
+            storage_routing: config,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'id' },
+        );
+    }
   } catch {
     // Ignore gracefully if column/migration is not yet applied
   }
@@ -111,28 +132,47 @@ export async function syncStorageRoutingToDb(config: StorageRoutingConfig): Prom
 
 export async function fetchStorageRoutingFromDb(): Promise<StorageRoutingConfig | null> {
   try {
-    const { data, error } = await supabase
-      .from('app_access_settings')
-      .select('storage_routing')
-      .eq('id', 'default')
-      .maybeSingle();
+    const { data: sessionData } = await supabase.auth.getSession();
+    const userId = sessionData?.session?.user?.id;
 
-    if (error || !data?.storage_routing || typeof data.storage_routing !== 'object') {
-      return null;
+    let rawRouting: Partial<StorageRoutingConfig> | null = null;
+
+    if (userId) {
+      const { data: userCfg } = await supabase
+        .from('user_storage_configs')
+        .select('storage_routing')
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (userCfg?.storage_routing && typeof userCfg.storage_routing === 'object') {
+        rawRouting = userCfg.storage_routing as Partial<StorageRoutingConfig>;
+      }
     }
 
-    const raw = data.storage_routing as Partial<StorageRoutingConfig>;
+    if (!rawRouting) {
+      const { data, error } = await supabase
+        .from('app_access_settings')
+        .select('storage_routing')
+        .eq('id', 'default')
+        .maybeSingle();
+
+      if (error || !data?.storage_routing || typeof data.storage_routing !== 'object') {
+        return null;
+      }
+      rawRouting = data.storage_routing as Partial<StorageRoutingConfig>;
+    }
+
     const normalized: StorageRoutingConfig = {
-      sourceZip: sanitizeProvider(raw.sourceZip, DEFAULT_STORAGE_ROUTING.sourceZip),
-      chunkMainFresh: sanitizeProvider(raw.chunkMainFresh, DEFAULT_STORAGE_ROUTING.chunkMainFresh),
-      releases: sanitizeProvider(raw.releases, DEFAULT_STORAGE_ROUTING.releases),
-      overrideMode: sanitizeOverride(raw.overrideMode),
-      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+      sourceZip: sanitizeProvider(rawRouting.sourceZip, DEFAULT_STORAGE_ROUTING.sourceZip),
+      chunkMainFresh: sanitizeProvider(rawRouting.chunkMainFresh, DEFAULT_STORAGE_ROUTING.chunkMainFresh),
+      releases: sanitizeProvider(rawRouting.releases, DEFAULT_STORAGE_ROUTING.releases),
+      overrideMode: sanitizeOverride(rawRouting.overrideMode),
+      updatedAt: typeof rawRouting.updatedAt === 'string' ? rawRouting.updatedAt : '',
     };
 
     try {
       if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(STORAGE_ROUTING_KEY, JSON.stringify(normalized));
+        localStorage.setItem(getRoutingStorageKey(userId), JSON.stringify(normalized));
       }
     } catch {
       // ignore

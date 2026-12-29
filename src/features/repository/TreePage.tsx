@@ -5,6 +5,7 @@ import FileExplorer from '@/features/repository/components/FileExplorer';
 import Breadcrumbs from '@/features/repository/components/Breadcrumbs';
 import ThemeSwitcher from '@/components/common/ThemeSwitcher';
 import { decodeTextBytes } from '@/lib/textDecoder';
+import { useAdmin } from '@/hooks/useAdmin';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import ReactMarkdown from 'react-markdown';
@@ -34,6 +35,7 @@ const TreePage: React.FC = () => {
 
   const navigate = useNavigate();
   const [loadingReadme, setLoadingReadme] = useState(false);
+  const { isSiteAdmin } = useAdmin();
 
   const {
     repoInfo, commits, activeCommit, files,
@@ -88,9 +90,9 @@ const TreePage: React.FC = () => {
           <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             <ThemeSwitcher />
             <Button variant="secondary" size="sm" asChild>
-              <Link to="/cloud-admin" className="h-8 gap-1.5 sm:gap-2 rounded-full px-2.5 sm:px-4">
+              <Link to={isSiteAdmin ? '/cloud-admin' : '/'} className="h-8 gap-1.5 sm:gap-2 rounded-full px-2.5 sm:px-4">
                 <ArrowLeft className="h-4 w-4 shrink-0" />
-                <span className="hidden md:inline">Back to Admin</span>
+                <span className="hidden md:inline">{isSiteAdmin ? 'Back to Admin' : 'Dashboard'}</span>
               </Link>
             </Button>
           </div>

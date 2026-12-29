@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useRepo } from '@/context/RepoContext';
 import { Loader2, AlertCircle } from 'lucide-react';
@@ -15,7 +15,7 @@ const RepoDownloadPage: React.FC = () => {
     loadRepo, loadCommits,
   } = useRepo();
 
-  const { isAdmin, loadingAdmin } = useAdmin();
+  const { isAdmin, loadingAdmin } = useAdmin(repoInfo ? (repoInfo.owner_id ?? null) : undefined);
   const { visibilityMap, loading: loadingVis } = useFileVisibility(repoInfo?.id);
   const [error, setError]         = useState<string | null>(null);
   const [started, setStarted]     = useState(false);

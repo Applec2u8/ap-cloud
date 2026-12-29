@@ -7,8 +7,26 @@ export const supabase = createClient(supabaseUrl, supabaseKey);
 
 export type RepoType = 'project' | 'sync';
 
+export interface UserProfile {
+  id: string;
+  username?: string | null;
+  email: string | null;
+  display_name: string | null;
+  role: 'admin' | 'user';
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicProfile {
+  id: string;
+  username: string;
+  display_name: string | null;
+  created_at: string;
+}
+
 export interface Repository {
   id: string;
+  owner_id?: string | null;
   name: string;
   description: string | null;
   visibility: 'public' | 'private';
@@ -22,6 +40,7 @@ export interface Repository {
 
 export interface Release {
   id: string;
+  owner_id?: string | null;
   app_name: string;
   version: string;
   filename: string;

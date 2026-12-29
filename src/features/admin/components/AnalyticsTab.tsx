@@ -1,5 +1,6 @@
-﻿import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { supabase } from '@/supabaseClient';
+import { useAdmin } from '@/hooks/useAdmin';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Activity, Eye, RefreshCw, Smartphone, Monitor, Package, Code2 } from 'lucide-react';
@@ -51,6 +52,7 @@ const AnalyticsTab: React.FC = () => {
   const [sourceDevices, setSourceDevices]     = useState<DeviceStat[]>([]);
   const [loading, setLoading] = useState(true);
   const [rangeDays, setRangeDays] = useState<7 | 30 | 'all'>(30);
+  const { userId } = useAdmin();
 
   const fetchAnalytics = useCallback(async () => {
     setLoading(true);
@@ -83,13 +85,14 @@ const AnalyticsTab: React.FC = () => {
       }
 
       const [reposRes, viewsRes, releaseViewsRes, downloadsRes] = await Promise.all([
-        supabase.from('repositories').select('id, name'),
+        supabase.from('repositories').select('id, name, owner_id'),
         viewsQuery,
         releaseViewsQuery,
         downloadsQuery,
       ]);
 
-      const repos     = reposRes.data      ?? [];
+      const repos = ((reposRes.data ?? []) as { id: string; name: string; owner_id?: string | null }[])
+        .filter((r) => !r.owner_id || !userId || r.owner_id === userId);
       const views     = viewsRes.data      ?? [];
       const rvws      = releaseViewsRes.data ?? [];
       const downloads = downloadsRes.data  ?? [];

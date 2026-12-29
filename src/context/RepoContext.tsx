@@ -49,6 +49,7 @@ export interface Commit {
 
 export interface RepoInfo {
   id: string;
+  owner_id?: string | null;
   name: string;
   description: string | null;
   visibility: 'public' | 'private';

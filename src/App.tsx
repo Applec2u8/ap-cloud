@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, useParams } from 'react-router-dom';
 import { AdminPage } from '@/features/admin';
 import {
   DownloadPage,
@@ -7,7 +7,13 @@ import {
   LatestVersionPage,
   ReleasesPage,
 } from '@/features/releases';
-import { NotFoundPage, PublicPage } from '@/features/public';
+import {
+  AppAuthHandshakePage,
+  HomeDashboardPage,
+  NotFoundPage,
+  PublicPage,
+  UserProfilePage,
+} from '@/features/public';
 import {
   RepositoryPage,
   TreePage,
@@ -37,14 +43,32 @@ const DeviceTokenSync: React.FC = () => {
   return null;
 };
 
+const AtHandleRoute: React.FC = () => {
+  const { handle } = useParams<{ handle: string }>();
+  if (handle && handle.startsWith('@') && handle.length > 1) {
+    return <UserProfilePage />;
+  }
+  return <NotFoundPage />;
+};
+
 const App: React.FC = () => {
   return (
     <BrowserRouter>
       <DeviceTokenSync />
       <UploadProvider>
         <Routes>
-        {/* Public catalog */}
-        <Route path="/" element={<PublicPage />} />
+        {/* Home: Repository Dashboard */}
+        <Route path="/" element={<HomeDashboardPage />} />
+
+        {/* Browser -> AP Save Sync Handshake */}
+        <Route path="/app-auth" element={<AppAuthHandshakePage />} />
+
+        {/* Public Library / All Releases (preserved) */}
+        <Route path="/releases" element={<PublicPage />} />
+        <Route path="/library" element={<PublicPage />} />
+
+        {/* GitHub-style Public User Profiles (/u/username and /@username) */}
+        <Route path="/u/:username" element={<UserProfilePage />} />
 
         {/* Admin upload & management — covers /cloud-admin and all sub-paths */}
         <Route path="/cloud-admin" element={<AdminPage />} />
@@ -90,7 +114,8 @@ const App: React.FC = () => {
         {/* Auto-Updater JSON endpoint: /api/latest */}
         <Route path="/api/latest" element={<LatestVersionPage />} />
 
-        {/* 404 */}
+        {/* /@username support & 404 */}
+        <Route path="/:handle" element={<AtHandleRoute />} />
         <Route path="/404" element={<NotFoundPage />} />
         <Route path="*" element={<NotFoundPage />} />
         </Routes>

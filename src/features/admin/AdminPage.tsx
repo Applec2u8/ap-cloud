@@ -12,12 +12,14 @@ import RepositoriesTab from '@/features/admin/components/RepositoriesTab';
 import AnalyticsTab from '@/features/admin/components/AnalyticsTab';
 import DatabaseTab from '@/features/admin/components/DatabaseTab';
 import NotFoundPage from '@/features/public/NotFoundPage';
+import { AuthGate } from '@/features/admin/components/AuthGate';
 import { checkAdminAccess, ensureDeviceTokenRegistered } from '@/lib/deviceToken';
+import { useAdmin } from '@/hooks/useAdmin';
 import { deleteReleaseStorageSafely } from '@/lib/storageCleanup';
 import { deleteDriveFiles } from '@/lib/gdriveClient';
 import { deleteMegaNodes } from '@/lib/megaClient';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
@@ -25,7 +27,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
-import { CloudUpload, Package, LogOut, ShieldCheck, AlertTriangle, CheckCircle2, Plus, ChevronDown, Search, Check, Mail, Lock } from 'lucide-react';
+import { CloudUpload, Package, LogOut, Loader2, AlertTriangle, CheckCircle2, Plus, ChevronDown, Search, Check } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 // ─── Theme detector helper ─────────────────────────────────────────────────────
@@ -201,111 +203,9 @@ const SearchableRepoSelect: React.FC<SearchableRepoSelectProps> = ({ repos, valu
   );
 };
 
-// ─── Auth Gate ────────────────────────────────────────────────────────────────
-const AuthGate: React.FC = () => {
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(false);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError('');
-    setLoading(true);
-    try {
-      const { error: signInError } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
-      if (signInError) {
-        setError(signInError.message || 'Invalid email or password. Please try again.');
-        setPassword('');
-      }
-      // On success, onAuthStateChange in AdminPage will fire automatically
-    } catch {
-      setError('An unexpected error occurred. Please try again.');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  return (
-    <div className="relative flex min-h-screen items-center justify-center p-6">
-      {/* Background glow */}
-      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_60%_60%_at_50%_50%,rgba(37,99,235,0.1)_0%,transparent_70%)]" />
-
-      <Card className="relative w-full max-w-[420px] shadow-xl">
-        <CardHeader className="items-center pb-2 pt-8 text-center">
-          <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-600 to-blue-700 text-2xl shadow-[0_8px_24px_rgba(37,99,235,0.35)]">
-            🔐
-          </div>
-          <CardTitle className="text-xl">Admin Access</CardTitle>
-          <p className="text-sm text-muted-foreground">AP-Cloud — Restricted Area</p>
-        </CardHeader>
-
-        <CardContent className="pb-8">
-          {error && (
-            <Alert variant="error" className="mb-5">
-              <AlertTriangle className="h-4 w-4 flex-shrink-0" />
-              <span>{error}</span>
-            </Alert>
-          )}
-
-          <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-            <div className="flex flex-col gap-2">
-              <Label htmlFor="admin-email">Email</Label>
-              <div className="relative">
-                <Mail className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  id="admin-email"
-                  type="email"
-                  placeholder="admin@example.com"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  autoFocus
-                  autoComplete="username"
-                  required
-                  disabled={loading}
-                  className="pl-9"
-                />
-              </div>
-            </div>
-            <div className="flex flex-col gap-2">
-              <Label htmlFor="admin-password">Password</Label>
-              <div className="relative">
-                <Lock className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  id="admin-password"
-                  type="password"
-                  placeholder="Enter your password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  autoComplete="current-password"
-                  required
-                  disabled={loading}
-                  className="pl-9"
-                />
-              </div>
-            </div>
-            <Button type="submit" className="w-full" id="admin-login-btn" disabled={loading || !email || !password}>
-              {loading ? (
-                <>
-                  <span className="spinner" style={{ width: 16, height: 16, borderWidth: 2 }} />
-                  Signing in...
-                </>
-              ) : (
-                <>
-                  <ShieldCheck className="h-4 w-4" />
-                  Sign In
-                </>
-              )}
-            </Button>
-          </form>
-        </CardContent>
-      </Card>
-    </div>
-  );
-};
-
 // ─── Admin Panel ──────────────────────────────────────────────────────────────
 const AdminPanel: React.FC = () => {
+  const { userId, userEmail } = useAdmin();
   const [activeTab, setActiveTab] = useState<'analytics' | 'repositories' | 'releases' | 'database'>('analytics');
   const [visitedTabs, setVisitedTabs] = useState<Set<'analytics' | 'repositories' | 'releases' | 'database'>>(
     () => new Set(['analytics']),
@@ -340,6 +240,7 @@ const AdminPanel: React.FC = () => {
   // Repository binding — every release MUST be scoped to a repository.
   const [repositories, setRepositories] = useState<{ id: string; name: string }[]>([]);
   const [selectedRepoId, setSelectedRepoId] = useState<string>('');
+  const [signingOut, setSigningOut] = useState(false);
 
   const baseUrl = window.location.origin;
   // Edge Function URL (true application/json — preferred for Python clients)
@@ -356,23 +257,28 @@ const AdminPanel: React.FC = () => {
       .from('releases')
       .select('*')
       .order('created_at', { ascending: false });
-    if (!error && data) setReleases(data as Release[]);
+    if (!error && data) {
+      const own = (data as Release[]).filter((r) => !r.owner_id || !userId || r.owner_id === userId);
+      setReleases(own);
+    }
     setLoadingReleases(false);
-  }, []);
+  }, [userId]);
 
   const fetchRepositories = useCallback(async () => {
     const { data } = await supabase
       .from('repositories')
-      .select('id, name')
+      .select('id, name, owner_id')
       .order('name', { ascending: true });
     if (data) {
-      setRepositories(data as { id: string; name: string }[]);
+      const own = (data as { id: string; name: string; owner_id?: string | null }[])
+        .filter((r) => !r.owner_id || !userId || r.owner_id === userId);
+      setRepositories(own);
       // Auto-select the first repo if none chosen yet (functional update avoids double-fetch on mount)
-      if (data.length > 0) {
-        setSelectedRepoId((prev) => prev || data[0].id);
+      if (own.length > 0) {
+        setSelectedRepoId((prev) => prev || own[0].id);
       }
     }
-  }, []);
+  }, [userId]);
 
   useEffect(() => {
     void fetchReleases();
@@ -525,8 +431,14 @@ const AdminPanel: React.FC = () => {
   };
 
   const handleSignOut = async () => {
-    await supabase.auth.signOut();
-    // onAuthStateChange in AdminPage will handle the redirect to AuthGate
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await supabase.auth.signOut();
+      // onAuthStateChange in AdminPage will handle the redirect to AuthGate
+    } finally {
+      setSigningOut(false);
+    }
   };
 
   return (
@@ -541,15 +453,25 @@ const AdminPanel: React.FC = () => {
           </a>
           <div className="flex shrink-0 items-center gap-2 sm:gap-3">
             <ThemeSwitcher />
-            <Badge variant="purple" className="hidden sm:inline-flex">Admin</Badge>
+            {userEmail && (
+              <span className="hidden md:inline-block max-w-[180px] truncate text-xs text-muted-foreground" title={userEmail}>
+                {userEmail}
+              </span>
+            )}
+            <Badge variant="purple" className="hidden sm:inline-flex">Workspace</Badge>
             <Button
               variant="secondary"
               size="sm"
+              disabled={signingOut}
               onClick={handleSignOut}
               className="h-8 gap-2 rounded-full px-3 sm:px-4"
             >
-              <LogOut className="h-4 w-4" />
-              <span className="hidden sm:inline">Sign Out</span>
+              {signingOut ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <LogOut className="h-4 w-4" />
+              )}
+              <span className="hidden sm:inline">{signingOut ? 'Signing Out...' : 'Sign Out'}</span>
             </Button>
           </div>
         </div>
@@ -870,6 +792,7 @@ const AdminPanel: React.FC = () => {
 // ─── Main Export ──────────────────────────────────────────────────────────────
 const AdminPage: React.FC = () => {
   const location = useLocation();
+  const { isSiteAdmin, loadingRole } = useAdmin();
   // null = still loading session, Session object = logged in, false = not logged in
   const [session, setSession] = useState<Session | null | false>(null);
   // null = checking DB access policy, true = allowed, false = denied (render 404)
@@ -915,7 +838,7 @@ const AdminPage: React.FC = () => {
   }, []);
 
   // Still resolving DB access policy or session — show spinner to avoid flash
-  if (accessAllowed === null || session === null) {
+  if (accessAllowed === null || session === null || (session && loadingRole)) {
     return (
       <div className="flex min-h-screen items-center justify-center">
         <span className="spinner" style={{ width: 36, height: 36 }} />
@@ -925,6 +848,7 @@ const AdminPage: React.FC = () => {
 
   if (!accessAllowed) return <NotFoundPage />;
   if (!session) return <AuthGate />;
+  if (!isSiteAdmin) return <NotFoundPage />;
   return <AdminPanel />;
 };
 

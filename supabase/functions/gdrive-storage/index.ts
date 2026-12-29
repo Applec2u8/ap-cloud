@@ -1,7 +1,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.0';
 import { unzipSync, zipSync } from 'https://esm.sh/fflate@0.8.2';
-import { requireAuth } from '../_shared/auth.ts';
+import { getOptionalAuthUser, isRepoOwner, requireAuth } from '../_shared/auth.ts';
 import {
   createResumableUploadSession,
   deleteFileOrFolder,
@@ -47,12 +47,7 @@ function getEffectiveVisibility(
   return true;
 }
 
-async function isAdminRequest(req: Request): Promise<boolean> {
-  const authHeader = req.headers.get('Authorization') ?? req.headers.get('authorization');
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
-  const { user, errorResponse } = await requireAuth(req);
-  return Boolean(user && !errorResponse);
-}
+// Ownership check helper is provided by ../_shared/auth.ts
 
 serve(async (req) => {
   if (req.method === 'OPTIONS') {
@@ -138,7 +133,10 @@ serve(async (req) => {
       const commitHash = (url.searchParams.get('commit_hash') ?? '').trim();
       const releaseId = (url.searchParams.get('release_id') ?? '').trim();
       const slug = (url.searchParams.get('slug') ?? '').trim();
-      const isAdmin = await isAdminRequest(req);
+      const authUser = await getOptionalAuthUser(req);
+      const isAdmin = repoId
+        ? await isRepoOwner(supabase, repoId, authUser?.id)
+        : Boolean(authUser);
 
       if (queryAction === 'index') {
         if (!repoId || !commitHash) {

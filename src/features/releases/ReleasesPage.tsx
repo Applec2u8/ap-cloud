@@ -367,7 +367,7 @@ const ReleasesPage: React.FC = () => {
 
   const { repoInfo, loadRepo } = useRepo();
   const { task: uploadTask, isActive: isAnyUploadActive, startReleaseUpload } = useUpload();
-  const { isAdmin } = useAdmin();
+  const { isAdmin, isSiteAdmin } = useAdmin(repoInfo ? (repoInfo.owner_id ?? null) : undefined);
 
   // Form state
   const [file, setFile] = useState<File | null>(null);
@@ -600,9 +600,9 @@ const ReleasesPage: React.FC = () => {
           <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             <ThemeSwitcher />
             <Button variant="secondary" size="sm" asChild>
-              <Link to="/cloud-admin" className="h-8 gap-1.5 sm:gap-2 rounded-full px-2.5 sm:px-4">
+              <Link to={isSiteAdmin ? '/cloud-admin' : '/'} className="h-8 gap-1.5 sm:gap-2 rounded-full px-2.5 sm:px-4">
                 <ArrowLeft className="h-4 w-4 shrink-0" />
-                <span className="hidden md:inline">Back to Admin</span>
+                <span className="hidden md:inline">{isSiteAdmin ? 'Back to Admin' : 'Dashboard'}</span>
               </Link>
             </Button>
           </div>

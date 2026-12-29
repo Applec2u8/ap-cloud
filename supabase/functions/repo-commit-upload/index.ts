@@ -27,6 +27,7 @@
 //         Deletes any partial chunks/artifacts for that commit_hash without creating a commit.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.0';
+import { isRepoOwner, requireAuth } from '../_shared/auth.ts';
 import {
   createResumableUploadSession,
   deleteFileOrFolder,
@@ -836,9 +837,6 @@ Deno.serve(async (req: Request) => {
     if (!repoId) {
       return jsonResponse({ error: 'Missing required query parameter: repo_id' }, 400);
     }
-    if (!token) {
-      return jsonResponse({ error: 'Unauthorized — missing upload token' }, 401);
-    }
 
     const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? '';
     const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
@@ -848,18 +846,34 @@ Deno.serve(async (req: Request) => {
 
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
-    // 1. Validate upload token against repo_commit_links
-    const { data: linkRow, error: linkErr } = await supabase
-      .from('repo_commit_links')
-      .select('id, is_active')
-      .eq('repository_id', repoId)
-      .eq('link_type', 'upload')
-      .eq('token', token)
-      .eq('is_active', true)
-      .maybeSingle();
+    let authorized = false;
+    if (token) {
+      // 1a. Validate upload token against repo_commit_links
+      const { data: linkRow, error: linkErr } = await supabase
+        .from('repo_commit_links')
+        .select('id, is_active')
+        .eq('repository_id', repoId)
+        .eq('link_type', 'upload')
+        .eq('token', token)
+        .eq('is_active', true)
+        .maybeSingle();
 
-    if (linkErr || !linkRow) {
-      return jsonResponse({ error: 'Unauthorized — invalid or revoked upload token' }, 401);
+      if (linkErr || !linkRow) {
+        return jsonResponse({ error: 'Unauthorized — invalid or revoked upload token' }, 401);
+      }
+      authorized = true;
+    } else if (bearerToken) {
+      // 1b. Validate Supabase Auth Bearer JWT for repository owner
+      const { user, errorResponse } = await requireAuth(req);
+      if (errorResponse || !user) return errorResponse!;
+      if (!(await isRepoOwner(supabase, repoId, user.id))) {
+        return jsonResponse({ error: 'Forbidden — you do not own this repository' }, 403);
+      }
+      authorized = true;
+    }
+
+    if (!authorized) {
+      return jsonResponse({ error: 'Unauthorized — missing upload token or session' }, 401);
     }
 
     // 2. Verify repository exists

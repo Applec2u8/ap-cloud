@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { MonitorSmartphone, Check, X } from 'lucide-react';
 import {
@@ -7,6 +7,7 @@ import {
   getCachedDeviceTokenName,
   subscribeDeviceTokenName,
 } from '@/lib/deviceToken';
+import { useAdmin } from '@/hooks/useAdmin';
 
 interface DeviceTokenBadgeProps {
   className?: string;
@@ -22,10 +23,12 @@ const SINGLE_TAP_DELAY_MS = 280;
 
 const DeviceTokenBadge: React.FC<DeviceTokenBadgeProps> = ({ className = '' }) => {
   const navigate = useNavigate();
+  const { isSiteAdmin } = useAdmin();
   const [tokenName, setTokenName] = useState<string | null>(() => getCachedDeviceTokenName());
   const [copied, setCopied] = useState(false);
   const [mobileExpanded, setMobileExpanded] = useState(false);
   const [hasAdminAccess, setHasAdminAccess] = useState(false);
+  const canEnterAdmin = hasAdminAccess && isSiteAdmin;
   const lastTapTimeRef = useRef<number>(0);
   const singleClickTimerRef = useRef<number | null>(null);
 
@@ -79,7 +82,7 @@ const DeviceTokenBadge: React.FC<DeviceTokenBadgeProps> = ({ className = '' }) =
   };
 
   const handleBadgeClick = () => {
-    if (!hasAdminAccess) {
+    if (!canEnterAdmin) {
       runSingleClickAction();
       return;
     }
@@ -116,7 +119,7 @@ const DeviceTokenBadge: React.FC<DeviceTokenBadgeProps> = ({ className = '' }) =
         type="button"
         onClick={handleBadgeClick}
         title={
-          hasAdminAccess
+          canEnterAdmin
             ? `Browser Token Name: ${tokenName} (click to copy, double-click for Admin)`
             : `Browser Token Name: ${tokenName} (click to copy)`
         }

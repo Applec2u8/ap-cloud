@@ -1,6 +1,6 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.0';
-import { requireAuth } from '../_shared/auth.ts';
+import { isRepoOwner, requireAuth } from '../_shared/auth.ts';
 import {
   createResumableUploadSession,
   deleteFileOrFolder,
@@ -33,9 +33,9 @@ serve(async (req) => {
     return new Response('ok', { headers: corsHeaders });
   }
 
-  // ── Auth Guard: only authenticated admins may merge chunks ───────────────
-  const { errorResponse } = await requireAuth(req);
-  if (errorResponse) return errorResponse;
+  // ── Auth Guard: only authenticated repo owners may merge chunks ──────────
+  const { user: authUser, errorResponse } = await requireAuth(req);
+  if (errorResponse || !authUser) return errorResponse!;
 
   try {
     const body = await req.json();
@@ -68,6 +68,11 @@ serve(async (req) => {
 
     if (!supabaseUrl || !supabaseServiceKey) {
       return jsonResponse({ error: 'Supabase environment variables not configured' }, 500);
+    }
+
+    const supabaseAdmin = createClient(supabaseUrl, supabaseServiceKey);
+    if (!(await isRepoOwner(supabaseAdmin, repoId, authUser.id))) {
+      return jsonResponse({ error: 'Forbidden — you do not own this repository' }, 403);
     }
 
     const BUCKET = 'repo-storage';

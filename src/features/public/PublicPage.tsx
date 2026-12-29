@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { supabase } from '@/supabaseClient';
 import type { Release } from '@/supabaseClient';
@@ -244,6 +244,13 @@ const PublicPage: React.FC = () => {
           </Link>
 
           <nav className="mt-6 flex flex-col gap-1">
+            <Link
+              to="/"
+              className="flex items-center gap-3 rounded-r-2xl px-4 py-2.5 text-sm text-muted-foreground no-underline transition hover:bg-accent hover:text-foreground"
+            >
+              <FolderGit2 className="h-4 w-4" />
+              Repositories
+            </Link>
             <a
               href="#releases"
               className="flex items-center gap-3 rounded-r-2xl bg-blue-50 px-4 py-2.5 text-sm font-semibold text-blue-700 dark:bg-blue-950/40 dark:text-blue-300"

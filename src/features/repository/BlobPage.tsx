@@ -59,12 +59,12 @@ const BlobPage: React.FC = () => {
   const [loadingBlob, setLoadingBlob] = useState(false);
   const [blobError, setBlobError] = useState<string | null>(null);
 
-  const { isAdmin } = useAdmin();
   const {
     repoInfo, commits, activeCommit, files,
     loadingRepo, loadingFiles, repoError, filesError,
     loadRepo, loadCommits, loadFiles, ensureFileContent,
   } = useRepo();
+  const { isAdmin, isSiteAdmin } = useAdmin(repoInfo ? (repoInfo.owner_id ?? null) : undefined);
   const { visibilityMap } = useFileVisibility(repoInfo?.id);
 
   // Load data if needed
@@ -199,9 +199,9 @@ const BlobPage: React.FC = () => {
           <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             <ThemeSwitcher />
             <Button variant="secondary" size="sm" asChild>
-              <Link to="/cloud-admin" className="h-8 gap-1.5 sm:gap-2 rounded-full px-2.5 sm:px-4">
+              <Link to={isSiteAdmin ? '/cloud-admin' : '/'} className="h-8 gap-1.5 sm:gap-2 rounded-full px-2.5 sm:px-4">
                 <ArrowLeft className="h-4 w-4 shrink-0" />
-                <span className="hidden md:inline">Back to Admin</span>
+                <span className="hidden md:inline">{isSiteAdmin ? 'Back to Admin' : 'Dashboard'}</span>
               </Link>
             </Button>
           </div>

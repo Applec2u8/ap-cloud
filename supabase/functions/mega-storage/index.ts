@@ -1,7 +1,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.0';
 import { unzipSync, zipSync } from 'https://esm.sh/fflate@0.8.2';
-import { requireAuth } from '../_shared/auth.ts';
+import { getOptionalAuthUser, isRepoOwner, requireAuth } from '../_shared/auth.ts';
 import {
   completeMegaDirectUpload,
   deleteMegaNode,
@@ -48,12 +48,7 @@ function getEffectiveVisibility(
   return true;
 }
 
-async function isAdminRequest(req: Request): Promise<boolean> {
-  const authHeader = req.headers.get('Authorization') ?? req.headers.get('authorization');
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
-  const { user, errorResponse } = await requireAuth(req);
-  return Boolean(user && !errorResponse);
-}
+// Ownership check helper is provided by ../_shared/auth.ts (getOptionalAuthUser + isRepoOwner)
 
 serve(async (req) => {
   if (req.method === 'OPTIONS') {
@@ -88,7 +83,10 @@ serve(async (req) => {
       const commitHash = (url.searchParams.get('commit_hash') ?? '').trim();
       const releaseId = (url.searchParams.get('release_id') ?? '').trim();
       const slug = (url.searchParams.get('slug') ?? '').trim();
-      const isAdmin = await isAdminRequest(req);
+      const authUser = await getOptionalAuthUser(req);
+      const isAdmin = repoId
+        ? await isRepoOwner(supabase, repoId, authUser?.id)
+        : Boolean(authUser);
 
       if (queryAction === 'index') {
         if (!repoId || !commitHash) {
@@ -333,9 +331,9 @@ serve(async (req) => {
       return jsonResponse({ error: 'Unsupported GET action' }, 400);
     }
 
-    // ── Authenticated Admin Write / Delete Actions ───────────────────────────
-    const { errorResponse } = await requireAuth(req);
-    if (errorResponse) return errorResponse;
+    // ── Authenticated Owner Write / Delete Actions ───────────────────────────
+    const { user: authUser, errorResponse } = await requireAuth(req);
+    if (errorResponse || !authUser) return errorResponse!;
 
     // Streaming binary upload for Commit ZIP
     if (req.method === 'POST' && queryAction === 'upload-commit') {
@@ -351,6 +349,10 @@ serve(async (req) => {
 
       if (!repoId || !commitHash || !req.body || !Number.isFinite(totalSize) || totalSize <= 0) {
         return jsonResponse({ error: 'Missing repo_id, commit_hash, body, or total_size' }, 400);
+      }
+
+      if (!(await isRepoOwner(supabase, repoId, authUser.id))) {
+        return jsonResponse({ error: 'Forbidden — you do not own this repository' }, 403);
       }
 
       const { data: repoRow } = await supabase

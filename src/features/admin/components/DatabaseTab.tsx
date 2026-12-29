@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { supabase } from '@/supabaseClient';
+import { useAdmin } from '@/hooks/useAdmin';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -108,14 +109,15 @@ const DatabaseTab: React.FC = () => {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [alert, setAlert] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
+  const { userId } = useAdmin();
   const [routingConfig, setRoutingConfig] = useState<StorageRoutingConfig>(() =>
-    getStorageRoutingConfig(),
+    getStorageRoutingConfig(userId),
   );
   const [driveStatus, setDriveStatus] = useState<DriveStatusResult | null>(null);
   const [megaStatus, setMegaStatus] = useState<MegaStatusResult | null>(null);
 
   const updateRouting = (patch: Partial<StorageRoutingConfig>) => {
-    const updated = saveStorageRoutingConfig(patch);
+    const updated = saveStorageRoutingConfig(patch, userId);
     setRoutingConfig(updated);
   };
   const scanSeqRef = useRef(0);
@@ -148,9 +150,9 @@ const DatabaseTab: React.FC = () => {
       megaStatusRes,
       dbRoutingRes,
     ] = await Promise.all([
-      supabase.from('repositories').select('id, name'),
+      supabase.from('repositories').select('id, name, owner_id'),
       supabase.from('commits').select('repo_id, commit_hash, archive_size, storage_provider'),
-      supabase.from('releases').select('id, repository_id, version, filename, public_url, size, storage_provider'),
+      supabase.from('releases').select('id, repository_id, version, filename, public_url, size, storage_provider, owner_id'),
       supabase.from('link_aliases').select('repository_id, slug, target_url'),
       supabase.from('repo_commit_links').select('*', { count: 'exact', head: true }),
       supabase.from('file_visibility').select('*', { count: 'exact', head: true }),
@@ -166,7 +168,8 @@ const DatabaseTab: React.FC = () => {
     setMegaStatus(megaStatusRes);
     if (dbRoutingRes) setRoutingConfig(dbRoutingRes);
 
-    const repoRows = (reposRes.data ?? []) as { id: string; name: string }[];
+    const repoRows = ((reposRes.data ?? []) as { id: string; name: string; owner_id?: string | null }[])
+      .filter((r) => !r.owner_id || !userId || r.owner_id === userId);
     const commitRows = (commitsRes.data ?? []) as {
       repo_id: string;
       commit_hash: string;

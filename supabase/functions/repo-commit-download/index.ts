@@ -13,6 +13,7 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.0';
 import { unzipSync, zipSync } from 'https://esm.sh/fflate@0.8.2';
+import { isRepoOwner, requireAuth } from '../_shared/auth.ts';
 import {
   downloadFileBytes,
   downloadFileStream,
@@ -167,9 +168,6 @@ Deno.serve(async (req: Request) => {
     if (!repoId) {
       return jsonError('Missing required query parameter: repo_id', 400);
     }
-    if (!token) {
-      return jsonError('Unauthorized — missing download token', 401);
-    }
 
     const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? '';
     const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
@@ -179,18 +177,34 @@ Deno.serve(async (req: Request) => {
 
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
-    // 1. Validate download token against repo_commit_links
-    const { data: linkRow, error: linkErr } = await supabase
-      .from('repo_commit_links')
-      .select('id, is_active')
-      .eq('repository_id', repoId)
-      .eq('link_type', 'download')
-      .eq('token', token)
-      .eq('is_active', true)
-      .maybeSingle();
+    let authorized = false;
+    if (token) {
+      // 1a. Validate download token against repo_commit_links
+      const { data: linkRow, error: linkErr } = await supabase
+        .from('repo_commit_links')
+        .select('id, is_active')
+        .eq('repository_id', repoId)
+        .eq('link_type', 'download')
+        .eq('token', token)
+        .eq('is_active', true)
+        .maybeSingle();
 
-    if (linkErr || !linkRow) {
-      return jsonError('Unauthorized — invalid or revoked download token', 401);
+      if (linkErr || !linkRow) {
+        return jsonError('Unauthorized — invalid or revoked download token', 401);
+      }
+      authorized = true;
+    } else if (bearerToken) {
+      // 1b. Validate Supabase Auth Bearer JWT for repository owner
+      const { user, errorResponse } = await requireAuth(req);
+      if (errorResponse || !user) return errorResponse!;
+      if (!(await isRepoOwner(supabase, repoId, user.id))) {
+        return jsonError('Forbidden — you do not own this repository', 403);
+      }
+      authorized = true;
+    }
+
+    if (!authorized) {
+      return jsonError('Unauthorized — missing download token or session', 401);
     }
 
     // 2. Verify repository exists

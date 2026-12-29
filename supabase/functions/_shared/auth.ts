@@ -1,10 +1,5 @@
 // supabase/functions/_shared/auth.ts
-// Shared authentication helper for Edge Functions that require admin access.
-//
-// Usage:
-//   import { requireAuth } from '../_shared/auth.ts';
-//   const { user, errorResponse } = await requireAuth(req);
-//   if (errorResponse) return errorResponse;
+// Shared authentication & ownership helpers for Edge Functions.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
@@ -23,10 +18,6 @@ export interface AuthResult {
 /**
  * Extracts and validates the Bearer token from the Authorization header.
  * Returns the authenticated user or a ready-to-return 401 Response.
- *
- * The token is validated against Supabase Auth (supabase.auth.getUser),
- * which verifies the JWT signature and expiry server-side — no client-side
- * comparisons, no hardcoded secrets.
  */
 export async function requireAuth(req: Request): Promise<AuthResult> {
   const authHeader = req.headers.get('Authorization') ?? req.headers.get('authorization');
@@ -79,4 +70,41 @@ export async function requireAuth(req: Request): Promise<AuthResult> {
   }
 
   return { user: data.user, errorResponse: null };
+}
+
+/**
+ * Optional auth check for GET endpoints that serve both public and owner-private resources.
+ */
+export async function getOptionalAuthUser(
+  req: Request,
+): Promise<{ id: string; email?: string } | null> {
+  const authHeader = req.headers.get('Authorization') ?? req.headers.get('authorization');
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const { user, errorResponse } = await requireAuth(req);
+  if (errorResponse || !user) return null;
+  return user;
+}
+
+/**
+ * Verifies that `userId` owns the given repository (or that owner_id is not yet set on legacy DBs).
+ */
+export async function isRepoOwner(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  supabaseAdmin: any,
+  repoId: string,
+  userId: string | null | undefined,
+): Promise<boolean> {
+  if (!userId || !repoId) return false;
+  const { data } = await supabaseAdmin
+    .from('repositories')
+    .select('owner_id')
+    .eq('id', repoId)
+    .maybeSingle();
+
+  if (!data) return false;
+  // If owner_id column exists and is populated, enforce strict match
+  if (data.owner_id) {
+    return data.owner_id === userId;
+  }
+  return true;
 }
