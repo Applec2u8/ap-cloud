@@ -38,3 +38,7 @@ ALTER TABLE public.app_auth_handshakes ENABLE ROW LEVEL SECURITY;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_repositories_owner_name_unique
     ON public.repositories (owner_id, lower(name))
     WHERE owner_id IS NOT NULL;
+
+-- Per-repository App Sync enable/disable flag (allows disabling app sync without deleting repo/commits)
+ALTER TABLE public.repositories
+    ADD COLUMN IF NOT EXISTS app_sync_enabled BOOLEAN NOT NULL DEFAULT true;

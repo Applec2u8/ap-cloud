@@ -8,7 +8,7 @@ import { supabase } from '@/supabaseClient';
 import {
   ArrowLeft, Settings, Globe, Lock, Save, Trash2,
   AlertTriangle, Check, Loader2, AlertCircle, Tag, Code,
-  Link as LinkIcon, ShieldAlert
+  Link as LinkIcon, ShieldAlert, RefreshCw, Power
 } from 'lucide-react';
 import { useAdmin } from '@/hooks/useAdmin';
 import { removeStoragePrefix, deleteReleaseStorageSafely } from '@/lib/storageCleanup';
@@ -34,6 +34,8 @@ const SettingsPage: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [togglingAppSync, setTogglingAppSync] = useState(false);
+  const [appSyncError, setAppSyncError] = useState<string | null>(null);
 
   const [deleting, setDeleting] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState('');
@@ -110,6 +112,42 @@ const SettingsPage: React.FC = () => {
       setSaveError(err.message ?? 'Failed to save settings.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleToggleAppSync = async () => {
+    if (!repoInfo || togglingAppSync) return;
+    const currentEnabled = repoInfo.app_sync_enabled !== false;
+    const nextEnabled = !currentEnabled;
+
+    if (
+      !nextEnabled &&
+      !window.confirm(
+        'Disable App Sync for this repository? AP Save Sync will be blocked from uploading until you re-enable it here. Your existing commits and files will NOT be deleted.',
+      )
+    ) {
+      return;
+    }
+
+    setTogglingAppSync(true);
+    setAppSyncError(null);
+    try {
+      const { error } = await supabase
+        .from('repositories')
+        .update({
+          app_sync_enabled: nextEnabled,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', repoInfo.id);
+
+      if (error) throw error;
+      setRepoInfo((prev) => (prev ? { ...prev, app_sync_enabled: nextEnabled } : prev));
+    } catch (err: unknown) {
+      setAppSyncError(
+        err instanceof Error ? err.message : 'Failed to update App Sync status.',
+      );
+    } finally {
+      setTogglingAppSync(false);
     }
   };
 
@@ -358,6 +396,71 @@ const SettingsPage: React.FC = () => {
               )}
             </div>
           </section>
+
+          {/* ── App Sync Control ─────────────────────────────────────────── */}
+          {isAdmin && (
+            <section className="rounded-xl border border-border/60 bg-card overflow-hidden shadow-sm">
+              <div className="bg-muted/40 px-6 py-4 border-b border-border/60 flex items-center justify-between gap-3 flex-wrap">
+                <h2 className="text-base font-semibold flex items-center gap-2">
+                  <RefreshCw className="h-4 w-4 text-purple-400" /> AP Save Sync Connection
+                </h2>
+                <Badge
+                  variant={repoInfo?.app_sync_enabled !== false ? 'green' : 'amber'}
+                  className="text-[11px]"
+                >
+                  {repoInfo?.app_sync_enabled !== false ? 'Sync Enabled' : 'Sync Disabled'}
+                </Badge>
+              </div>
+              <div className="p-6 space-y-3">
+                <div className="flex items-center justify-between gap-4 flex-wrap">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium">
+                      {repoInfo?.app_sync_enabled !== false
+                        ? 'App Sync is active for this repository'
+                        : 'App Sync is currently disabled'}
+                    </p>
+                    <p className="text-xs text-muted-foreground mt-0.5 leading-relaxed">
+                      {repoInfo?.app_sync_enabled !== false
+                        ? 'AP Save Sync can upload and sync commits to this repository. Disabling it pauses app uploads without deleting your repository or files.'
+                        : 'Uploads from AP Save Sync are blocked. Re-enable App Sync here so the app can sync this repository again.'}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={togglingAppSync}
+                    onClick={() => void handleToggleAppSync()}
+                    className={cn(
+                      'h-9 gap-2 flex-shrink-0',
+                      repoInfo?.app_sync_enabled !== false
+                        ? 'border-amber-500/40 text-amber-500 hover:bg-amber-500/10'
+                        : 'border-emerald-500/40 text-emerald-500 hover:bg-emerald-500/10',
+                    )}
+                  >
+                    {togglingAppSync ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Power className="h-4 w-4" />
+                    )}
+                    <span>
+                      {togglingAppSync
+                        ? 'Updating...'
+                        : repoInfo?.app_sync_enabled !== false
+                          ? 'Disable App Sync'
+                          : 'Enable App Sync'}
+                    </span>
+                  </Button>
+                </div>
+                {appSyncError && (
+                  <div className="flex items-center gap-2 rounded-lg border border-red-500/20 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-400">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{appSyncError}</span>
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
 
           {/* ── Danger Zone ──────────────────────────────────────────────── */}
           {isAdmin && (

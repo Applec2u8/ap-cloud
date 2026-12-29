@@ -54,6 +54,8 @@ export interface RepoInfo {
   description: string | null;
   visibility: 'public' | 'private';
   default_branch: string;
+  repo_type?: 'project' | 'sync';
+  app_sync_enabled?: boolean;
   drive_folder_id?: string | null;
   mega_folder_id?: string | null;
   created_at: string;

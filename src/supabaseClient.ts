@@ -32,6 +32,7 @@ export interface Repository {
   visibility: 'public' | 'private';
   default_branch: string;
   repo_type: RepoType;
+  app_sync_enabled?: boolean;
   drive_folder_id?: string | null;
   mega_folder_id?: string | null;
   created_at: string;

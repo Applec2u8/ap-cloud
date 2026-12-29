@@ -847,9 +847,10 @@ Deno.serve(async (req: Request) => {
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
     let authorized = false;
+    let linkRow: { id: string; is_active: boolean } | null = null;
     if (token) {
       // 1a. Validate upload token against repo_commit_links
-      const { data: linkRow, error: linkErr } = await supabase
+      const { data: fetchedLink, error: linkErr } = await supabase
         .from('repo_commit_links')
         .select('id, is_active')
         .eq('repository_id', repoId)
@@ -858,9 +859,10 @@ Deno.serve(async (req: Request) => {
         .eq('is_active', true)
         .maybeSingle();
 
-      if (linkErr || !linkRow) {
+      if (linkErr || !fetchedLink) {
         return jsonResponse({ error: 'Unauthorized — invalid or revoked upload token' }, 401);
       }
+      linkRow = fetchedLink;
       authorized = true;
     } else if (bearerToken) {
       // 1b. Validate Supabase Auth Bearer JWT for repository owner
@@ -876,15 +878,39 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: 'Unauthorized — missing upload token or session' }, 401);
     }
 
-    // 2. Verify repository exists
-    const { data: repo, error: repoErr } = await supabase
+    // 2. Verify repository exists & check App Sync status
+    let repo: { id: string; name: string; app_sync_enabled?: boolean | null } | null = null;
+    const { data: fullRepo, error: repoErr } = await supabase
       .from('repositories')
-      .select('id, name')
+      .select('id, name, app_sync_enabled')
       .eq('id', repoId)
       .maybeSingle();
 
-    if (repoErr || !repo) {
+    if (repoErr) {
+      const { data: minRepo, error: minErr } = await supabase
+        .from('repositories')
+        .select('id, name')
+        .eq('id', repoId)
+        .maybeSingle();
+      if (minErr || !minRepo) {
+        return jsonResponse({ error: 'Repository not found' }, 404);
+      }
+      repo = minRepo;
+    } else if (!fullRepo) {
       return jsonResponse({ error: 'Repository not found' }, 404);
+    } else {
+      repo = fullRepo;
+    }
+
+    if (repo.app_sync_enabled === false) {
+      return jsonResponse(
+        {
+          error:
+            'App Sync is disabled for this repository. Enable App Sync in Repository Settings on AP-Cloud to resume uploads.',
+          sync_status: 'disabled',
+        },
+        403,
+      );
     }
 
     // 3. Detect chunked upload / finalize / abort mode
@@ -1658,11 +1684,13 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: `Failed to record commit (rolled back): ${commitErr.message}` }, 500);
       }
 
-      supabase
-        .from('repo_commit_links')
-        .update({ last_used_at: new Date().toISOString() })
-        .eq('id', linkRow.id)
-        .then(() => undefined, (e) => console.error('last_used_at update err:', e));
+      if (linkRow?.id) {
+        supabase
+          .from('repo_commit_links')
+          .update({ last_used_at: new Date().toISOString() })
+          .eq('id', linkRow.id)
+          .then(() => undefined, (e) => console.error('last_used_at update err:', e));
+      }
 
       const modeBStorageLocation =
         effectiveProvider === 'mega'
@@ -2055,11 +2083,13 @@ Deno.serve(async (req: Request) => {
     }
 
     // 8. Update last_used_at (non-blocking)
-    supabase
-      .from('repo_commit_links')
-      .update({ last_used_at: new Date().toISOString() })
-      .eq('id', linkRow.id)
-      .then(() => undefined, (e) => console.error('last_used_at update err:', e));
+    if (linkRow?.id) {
+      supabase
+        .from('repo_commit_links')
+        .update({ last_used_at: new Date().toISOString() })
+        .eq('id', linkRow.id)
+        .then(() => undefined, (e) => console.error('last_used_at update err:', e));
+    }
 
     const modeAStorageLocation =
       effectiveProvider === 'mega'

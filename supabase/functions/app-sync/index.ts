@@ -310,7 +310,17 @@ serve(async (req: Request) => {
       const rawType = rawTypeSource.trim().toLowerCase();
       const repoType = rawType === 'project' ? 'project' : 'sync';
 
-      if (!rawName || !/^[a-zA-Z0-9_.-]+$/.test(rawName)) {
+      if (!rawName || /\s/.test(rawName)) {
+        return jsonResponse(
+          {
+            error:
+              'Repository name cannot be empty or contain spaces. Use hyphens (-) or underscores (_) instead.',
+          },
+          400,
+        );
+      }
+
+      if (!/^[a-zA-Z0-9_.-]+$/.test(rawName)) {
         return jsonResponse(
           {
             error:
@@ -343,8 +353,9 @@ serve(async (req: Request) => {
           visibility,
           repo_type: repoType,
           owner_id: user.id,
+          app_sync_enabled: true,
         })
-        .select('id, owner_id, name, description, visibility, default_branch, repo_type, created_at, updated_at')
+        .select('id, owner_id, name, description, visibility, default_branch, repo_type, app_sync_enabled, created_at, updated_at')
         .single();
 
       if (createErr || !createdRepo) {
@@ -392,11 +403,15 @@ serve(async (req: Request) => {
         createdRepo.id,
       )}&token=${encodeURIComponent(downloadToken)}`;
 
+      const appSyncEnabled = createdRepo.app_sync_enabled !== false;
+
       return jsonResponse(
         {
           repository: {
             ...createdRepo,
             category: createdRepo.repo_type,
+            app_sync_enabled: appSyncEnabled,
+            sync_status: appSyncEnabled ? 'enabled' : 'disabled',
           },
           direct_upload_url: directUploadUrl,
           direct_download_url: directDownloadUrl,
@@ -407,6 +422,196 @@ serve(async (req: Request) => {
         201,
         { 'X-AP-Storage-Provider': storageProvider },
       );
+    }
+
+    // ── 7. List Sync Repositories for Authenticated Owner ────────────────────
+    if (req.method === 'GET' && action === 'list-repos') {
+      const { user, errorResponse } = await requireAuth(req);
+      if (errorResponse || !user) return errorResponse!;
+
+      const requestedProvider = req.headers.get('x-storage-provider') ?? '';
+      const storageProvider = await resolveOwnerStorageProvider(
+        supabaseAdmin,
+        user.id,
+        requestedProvider,
+      );
+
+      const { data: repoRows, error: listErr } = await supabaseAdmin
+        .from('repositories')
+        .select('id, owner_id, name, description, visibility, default_branch, repo_type, app_sync_enabled, created_at, updated_at')
+        .eq('owner_id', user.id)
+        .eq('repo_type', 'sync')
+        .order('updated_at', { ascending: false });
+
+      if (listErr) {
+        return jsonResponse({ error: listErr.message }, 500);
+      }
+
+      const repos = (repoRows ?? []) as Array<{
+        id: string;
+        owner_id: string;
+        name: string;
+        description: string | null;
+        visibility: string;
+        default_branch: string;
+        repo_type: string;
+        app_sync_enabled?: boolean | null;
+        created_at: string;
+        updated_at: string;
+      }>;
+
+      const repoIds = repos.map((r) => r.id);
+      const linksByRepo = new Map<string, { upload?: string; download?: string }>();
+
+      if (repoIds.length > 0) {
+        const { data: linkRows } = await supabaseAdmin
+          .from('repo_commit_links')
+          .select('repository_id, link_type, token, is_active')
+          .in('repository_id', repoIds);
+
+        for (const row of (linkRows ?? []) as Array<{
+          repository_id: string;
+          link_type: 'upload' | 'download';
+          token: string;
+          is_active: boolean;
+        }>) {
+          if (!row.is_active) continue;
+          const entry = linksByRepo.get(row.repository_id) ?? {};
+          if (row.link_type === 'upload' && !entry.upload) entry.upload = row.token;
+          if (row.link_type === 'download' && !entry.download) entry.download = row.token;
+          linksByRepo.set(row.repository_id, entry);
+        }
+      }
+
+      const items = await Promise.all(
+        repos.map(async (repo) => {
+          const entry = linksByRepo.get(repo.id) ?? {};
+          let uploadToken = entry.upload ?? '';
+          let downloadToken = entry.download ?? '';
+
+          const toInsert: Array<{
+            repository_id: string;
+            link_type: 'upload' | 'download';
+            token: string;
+            is_active: boolean;
+            description: string;
+          }> = [];
+
+          if (!uploadToken) {
+            uploadToken = generateLinkToken('apul_');
+            toInsert.push({
+              repository_id: repo.id,
+              link_type: 'upload',
+              token: uploadToken,
+              is_active: true,
+              description: 'AP Save Sync Direct Upload',
+            });
+          }
+          if (!downloadToken) {
+            downloadToken = generateLinkToken('apdl_');
+            toInsert.push({
+              repository_id: repo.id,
+              link_type: 'download',
+              token: downloadToken,
+              is_active: true,
+              description: 'AP Save Sync Direct Download',
+            });
+          }
+
+          if (toInsert.length > 0) {
+            await supabaseAdmin
+              .from('repo_commit_links')
+              .upsert(toInsert, { onConflict: 'repository_id,link_type' });
+          }
+
+          const enabled = repo.app_sync_enabled !== false;
+          return {
+            repository: {
+              ...repo,
+              category: repo.repo_type,
+              app_sync_enabled: enabled,
+              sync_status: enabled ? 'enabled' : 'disabled',
+            },
+            app_sync_enabled: enabled,
+            sync_status: enabled ? 'enabled' : 'disabled',
+            direct_upload_url: `${supabaseUrl}/functions/v1/repo-commit-upload?repo_id=${encodeURIComponent(
+              repo.id,
+            )}&token=${encodeURIComponent(uploadToken)}`,
+            direct_download_url: `${supabaseUrl}/functions/v1/repo-commit-download?repo_id=${encodeURIComponent(
+              repo.id,
+            )}&token=${encodeURIComponent(downloadToken)}`,
+            upload_token: uploadToken,
+            download_token: downloadToken,
+            storage_provider: storageProvider,
+          };
+        }),
+      );
+
+      return jsonResponse(
+        {
+          repositories: items,
+          total: items.length,
+          storage_provider: storageProvider,
+        },
+        200,
+        { 'X-AP-Storage-Provider': storageProvider },
+      );
+    }
+
+    // ── 8. Enable / Disable App Sync (without deleting repo or storage) ───────
+    if (
+      req.method === 'POST' &&
+      (action === 'set-sync-status' || action === 'disable-sync' || action === 'enable-sync')
+    ) {
+      const { user, errorResponse } = await requireAuth(req);
+      if (errorResponse || !user) return errorResponse!;
+
+      const repoId = typeof body.repo_id === 'string' ? body.repo_id.trim() : '';
+      if (!repoId) {
+        return jsonResponse({ error: 'Missing required field: repo_id' }, 400);
+      }
+
+      const nextEnabled =
+        action === 'disable-sync'
+          ? false
+          : action === 'enable-sync'
+            ? true
+            : typeof body.enabled === 'boolean'
+              ? body.enabled
+              : null;
+
+      if (nextEnabled === null) {
+        return jsonResponse({ error: 'Missing boolean field: enabled' }, 400);
+      }
+
+      const { data: updatedRepo, error: updErr } = await supabaseAdmin
+        .from('repositories')
+        .update({
+          app_sync_enabled: nextEnabled,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', repoId)
+        .eq('owner_id', user.id)
+        .select('id, owner_id, name, repo_type, visibility, app_sync_enabled, updated_at')
+        .maybeSingle();
+
+      if (updErr) {
+        return jsonResponse({ error: updErr.message }, 500);
+      }
+      if (!updatedRepo) {
+        return jsonResponse({ error: 'Repository not found or forbidden' }, 404);
+      }
+
+      return jsonResponse({
+        success: true,
+        repository: {
+          ...updatedRepo,
+          category: updatedRepo.repo_type,
+          sync_status: updatedRepo.app_sync_enabled ? 'enabled' : 'disabled',
+        },
+        app_sync_enabled: updatedRepo.app_sync_enabled,
+        sync_status: updatedRepo.app_sync_enabled ? 'enabled' : 'disabled',
+      });
     }
 
     return jsonResponse({ error: `Unsupported action "${action}"` }, 400);

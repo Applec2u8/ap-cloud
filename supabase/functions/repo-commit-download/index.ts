@@ -178,9 +178,10 @@ Deno.serve(async (req: Request) => {
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
     let authorized = false;
+    let linkRow: { id: string; is_active: boolean } | null = null;
     if (token) {
       // 1a. Validate download token against repo_commit_links
-      const { data: linkRow, error: linkErr } = await supabase
+      const { data: fetchedLink, error: linkErr } = await supabase
         .from('repo_commit_links')
         .select('id, is_active')
         .eq('repository_id', repoId)
@@ -189,9 +190,10 @@ Deno.serve(async (req: Request) => {
         .eq('is_active', true)
         .maybeSingle();
 
-      if (linkErr || !linkRow) {
+      if (linkErr || !fetchedLink) {
         return jsonError('Unauthorized — invalid or revoked download token', 401);
       }
+      linkRow = fetchedLink;
       authorized = true;
     } else if (bearerToken) {
       // 1b. Validate Supabase Auth Bearer JWT for repository owner
@@ -252,11 +254,13 @@ Deno.serve(async (req: Request) => {
       }
 
       // Update last_used_at (non-blocking)
-      supabase
-        .from('repo_commit_links')
-        .update({ last_used_at: new Date().toISOString() })
-        .eq('id', linkRow.id)
-        .then(() => undefined, (e) => console.error('last_used_at update err:', e));
+      if (linkRow?.id) {
+        supabase
+          .from('repo_commit_links')
+          .update({ last_used_at: new Date().toISOString() })
+          .eq('id', linkRow.id)
+          .then(() => undefined, (e) => console.error('last_used_at update err:', e));
+      }
 
       const baseDownloadUrl = `${supabaseUrl}/functions/v1/repo-commit-download?repo_id=${repoId}&token=${encodeURIComponent(token)}`;
       const list = (commitRows ?? []).map((c, idx) => {
@@ -479,11 +483,13 @@ Deno.serve(async (req: Request) => {
 
     // ── Mode 3: Index (?action=index or &commit=<hash>&action=index) ────────
     if (isIndexMode) {
-      supabase
-        .from('repo_commit_links')
-        .update({ last_used_at: new Date().toISOString() })
-        .eq('id', linkRow.id)
-        .then(() => undefined, (e) => console.error('last_used_at update err:', e));
+      if (linkRow?.id) {
+        supabase
+          .from('repo_commit_links')
+          .update({ last_used_at: new Date().toISOString() })
+          .eq('id', linkRow.id)
+          .then(() => undefined, (e) => console.error('last_used_at update err:', e));
+      }
 
       interface PublicIndexFileItem {
         path: string;
@@ -606,11 +612,13 @@ Deno.serve(async (req: Request) => {
         return jsonError(`File bytes not found in archive for: ${cleanPath}`, 404);
       }
 
-      supabase
-        .from('repo_commit_links')
-        .update({ last_used_at: new Date().toISOString() })
-        .eq('id', linkRow.id)
-        .then(() => undefined, (e) => console.error('last_used_at update err:', e));
+      if (linkRow?.id) {
+        supabase
+          .from('repo_commit_links')
+          .update({ last_used_at: new Date().toISOString() })
+          .eq('id', linkRow.id)
+          .then(() => undefined, (e) => console.error('last_used_at update err:', e));
+      }
 
       const baseName = cleanPath.split('/').pop() || 'file';
       const fileHeaders: Record<string, string> = {
@@ -835,11 +843,13 @@ Deno.serve(async (req: Request) => {
     const ip = req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || 'unknown';
     const ua = req.headers.get('user-agent') || 'API/Direct';
 
-    supabase
-      .from('repo_commit_links')
-      .update({ last_used_at: new Date().toISOString() })
-      .eq('id', linkRow.id)
-      .then(() => undefined, (e) => console.error('last_used_at update err:', e));
+    if (linkRow?.id) {
+      supabase
+        .from('repo_commit_links')
+        .update({ last_used_at: new Date().toISOString() })
+        .eq('id', linkRow.id)
+        .then(() => undefined, (e) => console.error('last_used_at update err:', e));
+    }
 
     if (req.method !== 'HEAD') {
       supabase
