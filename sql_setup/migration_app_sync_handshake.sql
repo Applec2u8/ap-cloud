@@ -41,4 +41,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_repositories_owner_name_unique
 
 -- Per-repository App Sync enable/disable flag (allows disabling app sync without deleting repo/commits)
 ALTER TABLE public.repositories
-    ADD COLUMN IF NOT EXISTS app_sync_enabled BOOLEAN NOT NULL DEFAULT true;
+    ADD COLUMN IF NOT EXISTS app_sync_enabled BOOLEAN NOT NULL DEFAULT true,
+    ADD COLUMN IF NOT EXISTS local_folder_path TEXT,
+    ADD COLUMN IF NOT EXISTS app_sync_manifest JSONB;

@@ -35,6 +35,38 @@ function generateLinkToken(prefix: 'apul_' | 'apdl_'): string {
   return prefix + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+function sanitizeLocalFolderPath(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, 1024) : null;
+}
+
+function sanitizeManifestSummary(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const folderPath = sanitizeLocalFolderPath(
+    obj.local_folder_path ?? obj.localFolderPath ?? obj.folder_path ?? obj.folderPath,
+  );
+  return {
+    ...obj,
+    ...(folderPath ? { local_folder_path: folderPath } : {}),
+  };
+}
+
+function extractFolderPathFromManifest(
+  manifest: Record<string, unknown> | null,
+): string | null {
+  if (!manifest) return null;
+  return sanitizeLocalFolderPath(
+    manifest.local_folder_path ??
+      manifest.localFolderPath ??
+      manifest.folder_path ??
+      manifest.folderPath ??
+      manifest.save_path ??
+      manifest.savePath,
+  );
+}
+
 async function resolveOwnerStorageProvider(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   supabaseAdmin: any,
@@ -305,6 +337,13 @@ serve(async (req: Request) => {
       const rawType = rawTypeSource.trim().toLowerCase();
       const repoType = rawType === 'project' ? 'project' : 'sync';
 
+      const manifestObj = sanitizeManifestSummary(
+        body.ap_savesync_manifest ?? body.app_sync_manifest ?? body.manifest,
+      );
+      const localFolderPath =
+        sanitizeLocalFolderPath(body.local_folder_path ?? body.localFolderPath) ??
+        extractFolderPathFromManifest(manifestObj);
+
       if (!rawName || /\s/.test(rawName)) {
         return jsonResponse(
           {
@@ -340,17 +379,21 @@ serve(async (req: Request) => {
         );
       }
 
+      const insertPayload: Record<string, unknown> = {
+        name: rawName,
+        description,
+        visibility,
+        repo_type: repoType,
+        owner_id: user.id,
+        app_sync_enabled: true,
+        ...(localFolderPath ? { local_folder_path: localFolderPath } : {}),
+        ...(manifestObj ? { app_sync_manifest: manifestObj } : {}),
+      };
+
       const { data: createdRepo, error: createErr } = await supabaseAdmin
         .from('repositories')
-        .insert({
-          name: rawName,
-          description,
-          visibility,
-          repo_type: repoType,
-          owner_id: user.id,
-          app_sync_enabled: true,
-        })
-        .select('id, owner_id, name, description, visibility, default_branch, repo_type, app_sync_enabled, created_at, updated_at')
+        .insert(insertPayload)
+        .select('id, owner_id, name, description, visibility, default_branch, repo_type, app_sync_enabled, local_folder_path, app_sync_manifest, created_at, updated_at')
         .single();
 
       if (createErr || !createdRepo) {
@@ -399,6 +442,13 @@ serve(async (req: Request) => {
       )}&token=${encodeURIComponent(downloadToken)}`;
 
       const appSyncEnabled = createdRepo.app_sync_enabled !== false;
+      const resolvedManifest =
+        sanitizeManifestSummary(createdRepo.app_sync_manifest) ?? manifestObj ?? null;
+      const resolvedFolderPath =
+        sanitizeLocalFolderPath(createdRepo.local_folder_path) ??
+        extractFolderPathFromManifest(resolvedManifest) ??
+        localFolderPath ??
+        null;
 
       return jsonResponse(
         {
@@ -407,7 +457,11 @@ serve(async (req: Request) => {
             category: createdRepo.repo_type,
             app_sync_enabled: appSyncEnabled,
             sync_status: appSyncEnabled ? 'enabled' : 'disabled',
+            local_folder_path: resolvedFolderPath,
+            ap_savesync_manifest: resolvedManifest,
           },
+          local_folder_path: resolvedFolderPath,
+          ap_savesync_manifest: resolvedManifest,
           direct_upload_url: directUploadUrl,
           direct_download_url: directDownloadUrl,
           upload_token: uploadToken,
@@ -433,7 +487,7 @@ serve(async (req: Request) => {
 
       const { data: repoRows, error: listErr } = await supabaseAdmin
         .from('repositories')
-        .select('id, owner_id, name, description, visibility, default_branch, repo_type, app_sync_enabled, created_at, updated_at')
+        .select('id, owner_id, name, description, visibility, default_branch, repo_type, app_sync_enabled, local_folder_path, app_sync_manifest, created_at, updated_at')
         .eq('owner_id', user.id)
         .eq('repo_type', 'sync')
         .order('updated_at', { ascending: false });
@@ -451,18 +505,28 @@ serve(async (req: Request) => {
         default_branch: string;
         repo_type: string;
         app_sync_enabled?: boolean | null;
+        local_folder_path?: string | null;
+        app_sync_manifest?: Record<string, unknown> | null;
         created_at: string;
         updated_at: string;
       }>;
 
       const repoIds = repos.map((r) => r.id);
       const linksByRepo = new Map<string, { upload?: string; download?: string }>();
+      const latestCommitByRepo = new Map<string, string>();
 
       if (repoIds.length > 0) {
-        const { data: linkRows } = await supabaseAdmin
-          .from('repo_commit_links')
-          .select('repository_id, link_type, token, is_active')
-          .in('repository_id', repoIds);
+        const [{ data: linkRows }, { data: commitRows }] = await Promise.all([
+          supabaseAdmin
+            .from('repo_commit_links')
+            .select('repository_id, link_type, token, is_active')
+            .in('repository_id', repoIds),
+          supabaseAdmin
+            .from('commits')
+            .select('repo_id, commit_hash, created_at')
+            .in('repo_id', repoIds)
+            .order('created_at', { ascending: false }),
+        ]);
 
         for (const row of (linkRows ?? []) as Array<{
           repository_id: string;
@@ -475,6 +539,12 @@ serve(async (req: Request) => {
           if (row.link_type === 'upload' && !entry.upload) entry.upload = row.token;
           if (row.link_type === 'download' && !entry.download) entry.download = row.token;
           linksByRepo.set(row.repository_id, entry);
+        }
+
+        for (const c of (commitRows ?? []) as Array<{ repo_id: string; commit_hash: string }>) {
+          if (c?.repo_id && c?.commit_hash && !latestCommitByRepo.has(c.repo_id)) {
+            latestCommitByRepo.set(c.repo_id, c.commit_hash);
+          }
         }
       }
 
@@ -519,6 +589,44 @@ serve(async (req: Request) => {
               .upsert(toInsert, { onConflict: 'repository_id,link_type' });
           }
 
+          let manifestSummary = sanitizeManifestSummary(repo.app_sync_manifest);
+          let localFolderPath =
+            sanitizeLocalFolderPath(repo.local_folder_path) ??
+            extractFolderPathFromManifest(manifestSummary);
+
+          // Fallback: if DB lacks manifest/folder path and repo has a commit, inspect ap_savesync_manifest.json from latest commit
+          if ((!localFolderPath || !manifestSummary) && latestCommitByRepo.has(repo.id)) {
+            try {
+              const latestHash = latestCommitByRepo.get(repo.id)!;
+              const manifestUrl = `${supabaseUrl}/functions/v1/repo-commit-download?repo_id=${encodeURIComponent(
+                repo.id,
+              )}&token=${encodeURIComponent(downloadToken)}&commit=${encodeURIComponent(
+                latestHash,
+              )}&action=file&path=ap_savesync_manifest.json`;
+              const mRes = await fetch(manifestUrl, {
+                headers: { apikey: supabaseAnonKey },
+                signal: AbortSignal.timeout(3500),
+              });
+              if (mRes.ok) {
+                const parsed = sanitizeManifestSummary(await mRes.json().catch(() => null));
+                if (parsed) {
+                  manifestSummary = manifestSummary ?? parsed;
+                  localFolderPath = localFolderPath ?? extractFolderPathFromManifest(parsed);
+                  await supabaseAdmin
+                    .from('repositories')
+                    .update({
+                      ...(localFolderPath ? { local_folder_path: localFolderPath } : {}),
+                      app_sync_manifest: manifestSummary,
+                    })
+                    .eq('id', repo.id)
+                    .eq('owner_id', user.id);
+                }
+              }
+            } catch {
+              // non-fatal: repo may simply not contain ap_savesync_manifest.json
+            }
+          }
+
           const enabled = repo.app_sync_enabled !== false;
           return {
             repository: {
@@ -526,9 +634,13 @@ serve(async (req: Request) => {
               category: repo.repo_type,
               app_sync_enabled: enabled,
               sync_status: enabled ? 'enabled' : 'disabled',
+              local_folder_path: localFolderPath,
+              ap_savesync_manifest: manifestSummary,
             },
             app_sync_enabled: enabled,
             sync_status: enabled ? 'enabled' : 'disabled',
+            local_folder_path: localFolderPath,
+            ap_savesync_manifest: manifestSummary,
             direct_upload_url: `${supabaseUrl}/functions/v1/repo-commit-upload?repo_id=${encodeURIComponent(
               repo.id,
             )}&token=${encodeURIComponent(uploadToken)}`,
@@ -551,6 +663,52 @@ serve(async (req: Request) => {
         200,
         { 'X-AP-Storage-Provider': storageProvider },
       );
+    }
+
+    // ── 7B. Update local_folder_path / ap_savesync_manifest for Owner Repo ───
+    if (req.method === 'POST' && action === 'update-manifest') {
+      const { user, errorResponse } = await requireAuth(req);
+      if (errorResponse || !user) return errorResponse!;
+
+      const repoId = typeof body.repo_id === 'string' ? body.repo_id.trim() : '';
+      if (!repoId) {
+        return jsonResponse({ error: 'Missing required field: repo_id' }, 400);
+      }
+
+      const manifestSummary = sanitizeManifestSummary(
+        body.ap_savesync_manifest ?? body.app_sync_manifest ?? body.manifest,
+      );
+      const localFolderPath =
+        sanitizeLocalFolderPath(body.local_folder_path ?? body.localFolderPath) ??
+        extractFolderPathFromManifest(manifestSummary);
+
+      const updates: Record<string, unknown> = {
+        updated_at: new Date().toISOString(),
+      };
+      if (localFolderPath !== null) updates.local_folder_path = localFolderPath;
+      if (manifestSummary !== null) updates.app_sync_manifest = manifestSummary;
+
+      const { data: updatedRepo, error: updErr } = await supabaseAdmin
+        .from('repositories')
+        .update(updates)
+        .eq('id', repoId)
+        .eq('owner_id', user.id)
+        .select('id, owner_id, name, local_folder_path, app_sync_manifest, updated_at')
+        .maybeSingle();
+
+      if (updErr) {
+        return jsonResponse({ error: updErr.message }, 500);
+      }
+      if (!updatedRepo) {
+        return jsonResponse({ error: 'Repository not found or forbidden' }, 404);
+      }
+
+      return jsonResponse({
+        success: true,
+        repository: updatedRepo,
+        local_folder_path: updatedRepo.local_folder_path ?? null,
+        ap_savesync_manifest: updatedRepo.app_sync_manifest ?? null,
+      });
     }
 
     // ── 8. Enable / Disable App Sync (without deleting repo or storage) ───────

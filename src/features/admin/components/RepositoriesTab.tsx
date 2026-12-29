@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { Link } from 'react-router-dom';
 import { supabase } from '@/supabaseClient';
 import { useAdmin } from '@/hooks/useAdmin';
 import type { Repository, RepoType } from '@/supabaseClient';
@@ -688,12 +689,13 @@ const RepositoriesTab: React.FC = () => {
                       <div className="flex flex-col gap-1.5 min-w-0">
                         {/* Name + badges */}
                         <div className="flex items-center gap-2 flex-wrap">
-                          <a
-                            href={`/repo/ap-cloud/${repo.name}`}
+                          <Link
+                            to={`/repo/ap-cloud/${repo.name}`}
+                            state={{ from: 'admin', backTo: '/cloud-admin' }}
                             className="text-base font-bold text-blue-500 hover:underline truncate"
                           >
                             {repo.name}
-                          </a>
+                          </Link>
                           <Badge
                             variant={repo.visibility === 'public' ? 'outline' : 'purple'}
                             className="text-[10px] uppercase shrink-0"
@@ -759,7 +761,12 @@ const RepositoriesTab: React.FC = () => {
                       </div>
 
                       <Button variant="outline" size="sm" asChild className="shrink-0">
-                        <a href={`/repo/ap-cloud/${repo.name}`}>View</a>
+                        <Link
+                          to={`/repo/ap-cloud/${repo.name}`}
+                          state={{ from: 'admin', backTo: '/cloud-admin' }}
+                        >
+                          View
+                        </Link>
                       </Button>
                     </CardContent>
                   </Card>

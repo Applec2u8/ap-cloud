@@ -21,13 +21,15 @@ CREATE TABLE IF NOT EXISTS public.profiles (
     username     TEXT,
     email        TEXT,
     display_name TEXT,
+    avatar_url   TEXT,
     role         TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('admin', 'user')),
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 ALTER TABLE public.profiles
-    ADD COLUMN IF NOT EXISTS username TEXT;
+    ADD COLUMN IF NOT EXISTS username   TEXT,
+    ADD COLUMN IF NOT EXISTS avatar_url TEXT;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_username_lower
     ON public.profiles (lower(username))
@@ -172,18 +174,20 @@ END;
 $$;
 
 -- Safe public profile lookup RPC (exposes only non-sensitive public fields)
+DROP FUNCTION IF EXISTS public.get_public_profile(TEXT);
 CREATE OR REPLACE FUNCTION public.get_public_profile(p_username TEXT)
 RETURNS TABLE (
     id           UUID,
     username     TEXT,
     display_name TEXT,
+    avatar_url   TEXT,
     created_at   TIMESTAMPTZ
 )
 LANGUAGE sql
 SECURITY DEFINER
 SET search_path = public
 AS $$
-    SELECT p.id, p.username, p.display_name, p.created_at
+    SELECT p.id, p.username, p.display_name, p.avatar_url, p.created_at
     FROM public.profiles p
     WHERE lower(p.username) = lower(trim(ltrim(COALESCE(p_username, ''), '@')))
     LIMIT 1;
@@ -191,6 +195,98 @@ $$;
 
 REVOKE ALL ON FUNCTION public.get_public_profile(TEXT) FROM public;
 GRANT EXECUTE ON FUNCTION public.get_public_profile(TEXT) TO anon, authenticated;
+
+-- Safe public profile lookup by user UUID (for Repo header owner link)
+DROP FUNCTION IF EXISTS public.get_public_profile_by_id(UUID);
+CREATE OR REPLACE FUNCTION public.get_public_profile_by_id(p_user_id UUID)
+RETURNS TABLE (
+    id           UUID,
+    username     TEXT,
+    display_name TEXT,
+    avatar_url   TEXT,
+    created_at   TIMESTAMPTZ
+)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+    SELECT p.id, p.username, p.display_name, p.avatar_url, p.created_at
+    FROM public.profiles p
+    WHERE p.id = p_user_id
+    LIMIT 1;
+$$;
+
+REVOKE ALL ON FUNCTION public.get_public_profile_by_id(UUID) FROM public;
+GRANT EXECUTE ON FUNCTION public.get_public_profile_by_id(UUID) TO anon, authenticated;
+
+-- Username availability check for authenticated users editing their own profile
+CREATE OR REPLACE FUNCTION public.is_username_available(p_username TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+    SELECT NOT EXISTS (
+        SELECT 1
+        FROM public.profiles p
+        WHERE lower(p.username) = lower(trim(COALESCE(p_username, '')))
+          AND p.id <> auth.uid()
+    );
+$$;
+
+REVOKE ALL ON FUNCTION public.is_username_available(TEXT) FROM public;
+GRANT EXECUTE ON FUNCTION public.is_username_available(TEXT) TO authenticated;
+
+-- Avatars public storage bucket (owner-scoped write/update/delete)
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES (
+    'avatars',
+    'avatars',
+    true,
+    5242880,
+    ARRAY['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+)
+ON CONFLICT (id) DO UPDATE
+    SET public = true,
+        file_size_limit = 5242880,
+        allowed_mime_types = ARRAY['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+
+DROP POLICY IF EXISTS "avatars: public read"         ON storage.objects;
+DROP POLICY IF EXISTS "avatars: owner insert"        ON storage.objects;
+DROP POLICY IF EXISTS "avatars: owner update"        ON storage.objects;
+DROP POLICY IF EXISTS "avatars: owner delete"        ON storage.objects;
+
+CREATE POLICY "avatars: public read"
+    ON storage.objects FOR SELECT
+    USING (bucket_id = 'avatars');
+
+CREATE POLICY "avatars: owner insert"
+    ON storage.objects FOR INSERT
+    TO authenticated
+    WITH CHECK (
+        bucket_id = 'avatars'
+        AND (storage.foldername(name))[1] = auth.uid()::text
+    );
+
+CREATE POLICY "avatars: owner update"
+    ON storage.objects FOR UPDATE
+    TO authenticated
+    USING (
+        bucket_id = 'avatars'
+        AND (storage.foldername(name))[1] = auth.uid()::text
+    )
+    WITH CHECK (
+        bucket_id = 'avatars'
+        AND (storage.foldername(name))[1] = auth.uid()::text
+    );
+
+CREATE POLICY "avatars: owner delete"
+    ON storage.objects FOR DELETE
+    TO authenticated
+    USING (
+        bucket_id = 'avatars'
+        AND (storage.foldername(name))[1] = auth.uid()::text
+    );
 
 
 -- ── 2. Per-User Storage Configs Table ─────────────────────────────────────────

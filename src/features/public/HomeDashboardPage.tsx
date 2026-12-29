@@ -12,7 +12,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Alert } from '@/components/ui/alert';
-import { cn } from '@/lib/utils';
+import { cn, maskEmail } from '@/lib/utils';
 import {
   AlertTriangle,
   ArrowRight,
@@ -49,6 +49,7 @@ const HomeDashboardPage: React.FC = () => {
   const isAuthenticated = Boolean(userId);
 
   const [myUsername, setMyUsername] = useState<string | null>(null);
+  const [myAvatarUrl, setMyAvatarUrl] = useState<string | null>(null);
   const [repositories, setRepositories] = useState<Repository[]>([]);
   const [commitCounts, setCommitCounts] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(false);
@@ -99,7 +100,7 @@ const HomeDashboardPage: React.FC = () => {
           .order('updated_at', { ascending: false }),
         supabase
           .from('profiles')
-          .select('username')
+          .select('username, avatar_url')
           .eq('id', userId)
           .maybeSingle(),
       ]);
@@ -109,7 +110,9 @@ const HomeDashboardPage: React.FC = () => {
         : [];
 
       setRepositories(ownRepos);
-      setMyUsername((profileRes.data as { username?: string | null } | null)?.username ?? null);
+      const profRow = profileRes.data as { username?: string | null; avatar_url?: string | null } | null;
+      setMyUsername(profRow?.username ?? null);
+      setMyAvatarUrl(profRow?.avatar_url ?? null);
 
       const ownIds = ownRepos.map((r) => r.id);
       if (ownIds.length > 0) {
@@ -244,29 +247,41 @@ const HomeDashboardPage: React.FC = () => {
   );
 
   return (
-    <div className="flex min-h-screen flex-col bg-background text-foreground">
+    <div className="flex min-h-screen flex-col overflow-x-clip bg-background text-foreground">
       {/* ── Top Navbar ── */}
       <header className="sticky top-0 z-40 border-b border-border/50 bg-background/95 backdrop-blur-lg shadow-sm dark:border-white/10 dark:bg-black/25">
-        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-2 px-3 sm:gap-4 sm:px-6">
-          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 shrink-0">
-            <Link to="/" className="flex shrink-0 items-center gap-2 font-bold text-foreground no-underline whitespace-nowrap">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-sm">
-                <Cloud className="h-4 w-4" />
-              </div>
-              <span className="text-sm sm:text-base tracking-tight">AP-Cloud</span>
-            </Link>
-
-            <nav className="hidden lg:flex items-center gap-1 ml-2 shrink-0">
+        <div className="mx-auto flex h-16 w-full max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+            <div className="flex shrink-0 items-center gap-2.5 min-w-0">
               <Link
                 to="/"
-                className="flex items-center gap-1.5 rounded-lg bg-muted px-3 py-1.5 text-xs font-semibold text-foreground no-underline whitespace-nowrap shrink-0"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-sm no-underline"
+                title="AP-Cloud"
+              >
+                <Cloud className="h-4 w-4" />
+              </Link>
+              <div className="flex flex-col min-w-0 leading-tight">
+                <Link
+                  to="/"
+                  className="text-sm sm:text-base font-bold tracking-tight text-foreground no-underline whitespace-nowrap leading-tight"
+                >
+                  AP-Cloud
+                </Link>
+                <DeviceTokenBadge compact className="mt-0.5" />
+              </div>
+            </div>
+
+            <nav className="hidden lg:flex items-center gap-1 ml-2 min-w-0">
+              <Link
+                to="/"
+                className="flex items-center gap-1.5 rounded-lg bg-muted px-2.5 py-1.5 text-xs font-semibold text-foreground no-underline whitespace-nowrap shrink-0"
               >
                 <FolderGit2 className="h-3.5 w-3.5 text-blue-500 shrink-0" />
                 <span>Dashboard</span>
               </Link>
               <Link
                 to="/releases"
-                className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground no-underline transition-colors whitespace-nowrap shrink-0"
+                className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground no-underline transition-colors whitespace-nowrap shrink-0"
               >
                 <Package className="h-3.5 w-3.5 shrink-0" />
                 <span>All Releases</span>
@@ -274,7 +289,7 @@ const HomeDashboardPage: React.FC = () => {
               {isAuthenticated && myUsername && (
                 <Link
                   to={`/u/${encodeURIComponent(myUsername)}`}
-                  className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground no-underline transition-colors whitespace-nowrap shrink-0"
+                  className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground no-underline transition-colors whitespace-nowrap shrink-0"
                 >
                   <UserCheck className="h-3.5 w-3.5 shrink-0" />
                   <span>Public Profile</span>
@@ -284,7 +299,7 @@ const HomeDashboardPage: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => navigate('/cloud-admin')}
-                  className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground transition-colors whitespace-nowrap shrink-0"
+                  className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground transition-colors whitespace-nowrap shrink-0"
                 >
                   <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
                   <span>Workspace</span>
@@ -293,20 +308,50 @@ const HomeDashboardPage: React.FC = () => {
             </nav>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 min-w-0">
-            <DeviceTokenBadge />
+          <div className="flex items-center gap-2 shrink-0 min-w-0">
             <ThemeSwitcher />
 
             {isAuthenticated ? (
               <>
-                {userEmail && (
-                  <span
-                    className="hidden xl:inline-block max-w-[150px] truncate text-xs text-muted-foreground"
-                    title={userEmail}
-                  >
-                    {userEmail}
-                  </span>
-                )}
+                <Link
+                  to="/settings/account"
+                  title="Account & Security Settings"
+                  className="hidden xl:flex items-center gap-2 rounded-full border border-border/60 bg-muted/40 pl-1.5 pr-2.5 py-1 hover:bg-muted transition-colors no-underline max-w-[180px] min-w-0"
+                >
+                  {myAvatarUrl ? (
+                    <img
+                      src={myAvatarUrl}
+                      alt={myUsername || 'Avatar'}
+                      className="h-6 w-6 rounded-full object-cover shrink-0"
+                    />
+                  ) : (
+                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600 text-[10px] font-bold text-white">
+                      {(myUsername?.[0] || 'U').toUpperCase()}
+                    </span>
+                  )}
+                  <div className="flex flex-col items-start justify-center leading-tight min-w-0">
+                    <span className="w-full truncate text-xs font-semibold text-foreground">
+                      {myUsername ? `@${myUsername}` : 'Account'}
+                    </span>
+                    {userEmail && (
+                      <span className="w-full truncate text-[10px] font-mono text-muted-foreground">
+                        {maskEmail(userEmail)}
+                      </span>
+                    )}
+                  </div>
+                </Link>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  asChild
+                  className="xl:hidden h-8 w-8 rounded-full p-0 shrink-0"
+                  title="Account Settings"
+                >
+                  <Link to="/settings/account">
+                    <Settings className="h-4 w-4" />
+                  </Link>
+                </Button>
                 <Button
                   type="button"
                   size="sm"
@@ -344,7 +389,7 @@ const HomeDashboardPage: React.FC = () => {
         </div>
 
         {/* Mobile & Tablet/iPad sub-nav */}
-        <div className="flex lg:hidden items-center gap-1.5 border-t border-border/40 px-3 sm:px-6 py-1.5 overflow-x-auto no-scrollbar">
+        <div className="mx-auto flex w-full max-w-6xl lg:hidden items-center gap-1.5 border-t border-border/40 px-4 sm:px-6 py-1.5 overflow-x-auto no-scrollbar">
           <Link
             to="/"
             className="flex items-center gap-1.5 rounded-md bg-muted px-2.5 py-1 text-xs font-semibold text-foreground no-underline shrink-0 whitespace-nowrap"
@@ -382,8 +427,8 @@ const HomeDashboardPage: React.FC = () => {
       </header>
 
       {/* ── Main Content ── */}
-      <main className="flex-1 px-3.5 py-6 sm:px-6 sm:py-8">
-        <div className="mx-auto max-w-6xl space-y-6">
+      <main className="flex-1 py-6 sm:py-8">
+        <div className="mx-auto w-full max-w-6xl px-4 sm:px-6 space-y-6">
           {alert && (
             <Alert
               variant={alert.type === 'success' ? 'success' : 'error'}
@@ -525,7 +570,11 @@ const HomeDashboardPage: React.FC = () => {
                     )}
                   </div>
                   <p className="mt-1 text-xs sm:text-sm text-muted-foreground">
-                    Showing only repositories owned by your account ({userEmail || 'signed in'}).
+                    Showing only repositories owned by{' '}
+                    <span className="font-medium text-foreground">
+                      {myUsername ? `@${myUsername}` : 'your account'}
+                    </span>
+                    {userEmail ? ` (${maskEmail(userEmail)})` : ''}.
                   </p>
                 </div>
 
@@ -683,6 +732,7 @@ const HomeDashboardPage: React.FC = () => {
                               <div className="flex items-center gap-2 min-w-0 flex-wrap">
                                 <Link
                                   to={`/repo/${encodeURIComponent(ownerSlug)}/${repo.name}`}
+                                  state={{ from: 'dashboard', backTo: '/' }}
                                   className="text-base font-bold text-blue-600 dark:text-blue-400 hover:underline truncate"
                                 >
                                   {repo.name}
@@ -736,13 +786,20 @@ const HomeDashboardPage: React.FC = () => {
 
                             <div className="flex items-center gap-1.5 shrink-0">
                               <Button variant="ghost" size="sm" asChild className="h-7 px-2 text-xs">
-                                <Link to={`/repo/${encodeURIComponent(ownerSlug)}/${repo.name}/settings`} title="Settings">
+                                <Link
+                                  to={`/repo/${encodeURIComponent(ownerSlug)}/${repo.name}/settings`}
+                                  state={{ from: 'dashboard', backTo: '/' }}
+                                  title="Settings"
+                                >
                                   <Settings className="h-3.5 w-3.5" />
                                 </Link>
                               </Button>
 
                               <Button variant="outline" size="sm" asChild className="h-7 gap-1 px-2.5 text-xs">
-                                <Link to={`/repo/${encodeURIComponent(ownerSlug)}/${repo.name}`}>
+                                <Link
+                                  to={`/repo/${encodeURIComponent(ownerSlug)}/${repo.name}`}
+                                  state={{ from: 'dashboard', backTo: '/' }}
+                                >
                                   <span>Open</span>
                                   <ArrowUpRight className="h-3 w-3" />
                                 </Link>
@@ -774,7 +831,8 @@ const HomeDashboardPage: React.FC = () => {
               <div>
                 <CardTitle className="text-lg">Create New Repository</CardTitle>
                 <CardDescription className="text-xs mt-1">
-                  Owned by your account ({userEmail || 'signed in'})
+                  Owned by {myUsername ? `@${myUsername}` : 'your account'}
+                  {userEmail ? ` (${maskEmail(userEmail)})` : ''}
                 </CardDescription>
               </div>
               <button

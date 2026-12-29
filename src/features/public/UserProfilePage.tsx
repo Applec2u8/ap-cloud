@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { supabase, type PublicProfile, type Repository } from '@/supabaseClient';
+import { useAdmin } from '@/hooks/useAdmin';
 import ThemeSwitcher from '@/components/common/ThemeSwitcher';
 import DeviceTokenBadge from '@/components/common/DeviceTokenBadge';
 import NotFoundPage from '@/features/public/NotFoundPage';
@@ -25,6 +26,7 @@ import {
 
 const UserProfilePage: React.FC = () => {
   const { username, handle } = useParams<{ username?: string; handle?: string }>();
+  const { userId } = useAdmin();
   const rawHandle = (username ?? handle ?? '').trim();
   const cleanUsername = rawHandle.replace(/^@+/, '').trim();
 
@@ -138,16 +140,25 @@ const UserProfilePage: React.FC = () => {
       <header className="sticky top-0 z-40 border-b border-border/50 bg-background/95 backdrop-blur-lg shadow-sm dark:border-white/10 dark:bg-black/25">
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-2 px-3 sm:gap-4 sm:px-6">
           <div className="flex items-center gap-2.5 min-w-0 shrink-0">
-            <Link to="/" className="flex shrink-0 items-center gap-2 font-bold text-foreground no-underline whitespace-nowrap">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-sm">
-                <Cloud className="h-4 w-4" />
-              </div>
-              <span className="text-sm sm:text-base tracking-tight">AP-Cloud</span>
+            <Link
+              to="/"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-sm no-underline"
+              title="AP-Cloud"
+            >
+              <Cloud className="h-4 w-4" />
             </Link>
+            <div className="flex flex-col min-w-0 leading-tight">
+              <Link
+                to="/"
+                className="text-sm sm:text-base font-bold tracking-tight text-foreground no-underline whitespace-nowrap leading-tight"
+              >
+                AP-Cloud
+              </Link>
+              <DeviceTokenBadge compact className="mt-0.5" />
+            </div>
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 min-w-0">
-            <DeviceTokenBadge />
             <ThemeSwitcher />
             <Button variant="outline" size="sm" asChild className="h-8 gap-1.5 rounded-full px-3 text-xs shrink-0 whitespace-nowrap">
               <Link to="/">
@@ -172,8 +183,16 @@ const UserProfilePage: React.FC = () => {
               {/* Left Sidebar: Public Profile Card */}
               <aside className="rounded-2xl border border-border/70 bg-card p-5 sm:p-6 shadow-sm space-y-4">
                 <div className="flex items-center gap-3.5 lg:flex-col lg:items-start">
-                  <div className="flex h-14 w-14 lg:h-20 lg:w-20 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-md">
-                    <User className="h-7 w-7 lg:h-9 lg:w-9" />
+                  <div className="flex h-14 w-14 lg:h-20 lg:w-20 shrink-0 overflow-hidden items-center justify-center rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-md">
+                    {profile.avatar_url ? (
+                      <img
+                        src={profile.avatar_url}
+                        alt={profile.display_name || profile.username}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <User className="h-7 w-7 lg:h-9 lg:w-9" />
+                    )}
                   </div>
                   <div className="min-w-0">
                     <h1 className="text-lg sm:text-xl font-bold tracking-tight text-foreground truncate">
@@ -198,12 +217,22 @@ const UserProfilePage: React.FC = () => {
                   </div>
                 </div>
 
-                <Button variant="outline" size="sm" asChild className="w-full gap-1.5 text-xs">
-                  <Link to="/releases">
-                    <Package className="h-3.5 w-3.5" />
-                    <span>All Public Releases</span>
-                  </Link>
-                </Button>
+                <div className="flex flex-col gap-2">
+                  {userId && userId === profile.id && (
+                    <Button variant="default" size="sm" asChild className="w-full gap-1.5 text-xs">
+                      <Link to="/settings/account">
+                        <User className="h-3.5 w-3.5" />
+                        <span>Edit Profile &amp; Security</span>
+                      </Link>
+                    </Button>
+                  )}
+                  <Button variant="outline" size="sm" asChild className="w-full gap-1.5 text-xs">
+                    <Link to="/releases">
+                      <Package className="h-3.5 w-3.5" />
+                      <span>All Public Releases</span>
+                    </Link>
+                  </Button>
+                </div>
               </aside>
 
               {/* Right Column: Public Repositories List (Read-Only) */}
@@ -270,6 +299,10 @@ const UserProfilePage: React.FC = () => {
                                 <div className="flex items-center gap-2 min-w-0 flex-wrap">
                                   <Link
                                     to={`/repo/${encodeURIComponent(profile.username)}/${repo.name}`}
+                                    state={{
+                                      from: 'profile',
+                                      backTo: `/u/${encodeURIComponent(profile.username)}`,
+                                    }}
                                     className="text-base font-bold text-blue-600 dark:text-blue-400 hover:underline truncate"
                                   >
                                     {repo.name}
@@ -315,7 +348,13 @@ const UserProfilePage: React.FC = () => {
                               </div>
 
                               <Button variant="outline" size="sm" asChild className="h-7 gap-1 px-2.5 text-xs shrink-0">
-                                <Link to={`/repo/${encodeURIComponent(profile.username)}/${repo.name}`}>
+                                <Link
+                                  to={`/repo/${encodeURIComponent(profile.username)}/${repo.name}`}
+                                  state={{
+                                    from: 'profile',
+                                    backTo: `/u/${encodeURIComponent(profile.username)}`,
+                                  }}
+                                >
                                   <span>Open</span>
                                   <ArrowUpRight className="h-3 w-3" />
                                 </Link>

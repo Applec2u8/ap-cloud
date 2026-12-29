@@ -20,7 +20,7 @@ import {
   BlobPage,
   RepoDownloadPage,
 } from '@/features/repository';
-import { SettingsPage } from '@/features/settings';
+import { AccountSettingsPage, SettingsPage } from '@/features/settings';
 import { LinksPage } from '@/features/links';
 import { RepoProvider } from '@/context/RepoContext';
 import { UploadProvider } from '@/context/UploadContext';
@@ -59,6 +59,9 @@ const App: React.FC = () => {
         <Routes>
         {/* Home: Repository Dashboard */}
         <Route path="/" element={<HomeDashboardPage />} />
+
+        {/* Account Settings (Profile & Security) */}
+        <Route path="/settings/account" element={<AccountSettingsPage />} />
 
         {/* Browser -> AP Save Sync Handshake */}
         <Route path="/app-auth" element={<AppAuthHandshakePage />} />

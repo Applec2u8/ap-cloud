@@ -189,6 +189,55 @@ function normalizeCommitHash(raw: string): string {
   return '';
 }
 
+async function syncAppSaveSyncMetadata(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  supabase: any,
+  repoId: string,
+  zipBytes: Uint8Array | null,
+  fallbackFolderPath?: string | null,
+): Promise<void> {
+  try {
+    let manifestObj: Record<string, unknown> | null = null;
+    let folderPath: string | null =
+      typeof fallbackFolderPath === 'string' && fallbackFolderPath.trim()
+        ? fallbackFolderPath.trim().slice(0, 1024)
+        : null;
+
+    if (zipBytes && zipBytes.byteLength > 0 && zipBytes.byteLength <= 15 * 1024 * 1024) {
+      const entries = unzipSync(zipBytes);
+      const manifestKey = Object.keys(entries).find(
+        (k) => k.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase() === 'ap_savesync_manifest.json',
+      );
+      if (manifestKey && entries[manifestKey]) {
+        const parsed = JSON.parse(new TextDecoder().decode(entries[manifestKey]));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          manifestObj = parsed as Record<string, unknown>;
+          const candidatePath =
+            manifestObj.local_folder_path ??
+            manifestObj.localFolderPath ??
+            manifestObj.folder_path ??
+            manifestObj.folderPath ??
+            manifestObj.save_path ??
+            manifestObj.savePath;
+          if (typeof candidatePath === 'string' && candidatePath.trim()) {
+            folderPath = candidatePath.trim().slice(0, 1024);
+          }
+        }
+      }
+    }
+
+    if (!manifestObj && !folderPath) return;
+
+    const updates: Record<string, unknown> = {};
+    if (folderPath) updates.local_folder_path = folderPath;
+    if (manifestObj) updates.app_sync_manifest = manifestObj;
+
+    await supabase.from('repositories').update(updates).eq('id', repoId);
+  } catch {
+    // Non-fatal: never break commit upload if manifest extraction fails
+  }
+}
+
 async function cleanupCommitArtifacts(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   supabase: any,
@@ -1692,6 +1741,16 @@ Deno.serve(async (req: Request) => {
           .then(() => undefined, (e) => console.error('last_used_at update err:', e));
       }
 
+      void syncAppSaveSyncMetadata(
+        supabase,
+        repoId,
+        null,
+        req.headers.get('x-local-folder-path') ??
+          (typeof parsedJsonBody?.local_folder_path === 'string'
+            ? parsedJsonBody.local_folder_path
+            : null),
+      );
+
       const modeBStorageLocation =
         effectiveProvider === 'mega'
           ? `AP-Cloud/repos/${repoId}/commits/${commitHash}`
@@ -2082,7 +2141,7 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: `Failed to record commit: ${commitErr.message}` }, 500);
     }
 
-    // 8. Update last_used_at (non-blocking)
+    // 8. Update last_used_at & sync AP Save Sync manifest metadata (non-blocking)
     if (linkRow?.id) {
       supabase
         .from('repo_commit_links')
@@ -2090,6 +2149,16 @@ Deno.serve(async (req: Request) => {
         .eq('id', linkRow.id)
         .then(() => undefined, (e) => console.error('last_used_at update err:', e));
     }
+
+    void syncAppSaveSyncMetadata(
+      supabase,
+      repoId,
+      zipBytes,
+      req.headers.get('x-local-folder-path') ??
+        (typeof parsedJsonBody?.local_folder_path === 'string'
+          ? parsedJsonBody.local_folder_path
+          : null),
+    );
 
     const modeAStorageLocation =
       effectiveProvider === 'mega'

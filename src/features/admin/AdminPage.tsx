@@ -28,7 +28,7 @@ import { Alert } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
 import { CloudUpload, Package, LogOut, Loader2, AlertTriangle, CheckCircle2, Plus, ChevronDown, Search, Check } from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { cn, maskEmail } from '@/lib/utils';
 
 // ─── Theme detector helper ─────────────────────────────────────────────────────
 const getActiveTheme = (): 'light' | 'dark' | 'liquid-glass' => {
@@ -454,8 +454,8 @@ const AdminPanel: React.FC = () => {
           <div className="flex shrink-0 items-center gap-2 sm:gap-3">
             <ThemeSwitcher />
             {userEmail && (
-              <span className="hidden md:inline-block max-w-[180px] truncate text-xs text-muted-foreground" title={userEmail}>
-                {userEmail}
+              <span className="hidden md:inline-block max-w-[160px] truncate text-xs font-mono text-muted-foreground">
+                {maskEmail(userEmail)}
               </span>
             )}
             <Badge variant="purple" className="hidden sm:inline-flex">Workspace</Badge>

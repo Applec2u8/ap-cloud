@@ -11,6 +11,7 @@ import { useAdmin } from '@/hooks/useAdmin';
 
 interface DeviceTokenBadgeProps {
   className?: string;
+  compact?: boolean;
 }
 
 /**
@@ -21,7 +22,7 @@ interface DeviceTokenBadgeProps {
 const DOUBLE_TAP_WINDOW_MS = 320;
 const SINGLE_TAP_DELAY_MS = 280;
 
-const DeviceTokenBadge: React.FC<DeviceTokenBadgeProps> = ({ className = '' }) => {
+const DeviceTokenBadge: React.FC<DeviceTokenBadgeProps> = ({ className = '', compact = false }) => {
   const navigate = useNavigate();
   const { isSiteAdmin } = useAdmin();
   const [tokenName, setTokenName] = useState<string | null>(() => getCachedDeviceTokenName());
@@ -123,12 +124,16 @@ const DeviceTokenBadge: React.FC<DeviceTokenBadgeProps> = ({ className = '' }) =
             ? `Browser Token Name: ${tokenName} (click to copy, double-click for Admin)`
             : `Browser Token Name: ${tokenName} (click to copy)`
         }
-        className={`inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-muted/60 px-2.5 py-1 text-[11px] sm:text-xs font-medium text-foreground/90 transition hover:bg-muted max-w-[130px] sm:max-w-[260px] shrink-0 dark:border-white/15 dark:bg-white/[0.06] dark:hover:bg-white/10 ${className}`}
+        className={
+          compact
+            ? `inline-flex items-center gap-1 text-[10px] font-medium text-muted-foreground hover:text-foreground transition max-w-[160px] sm:max-w-[210px] leading-none text-left ${className}`
+            : `inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-muted/60 px-2.5 py-1 text-[11px] sm:text-xs font-medium text-foreground/90 transition hover:bg-muted max-w-[130px] sm:max-w-[260px] shrink-0 dark:border-white/15 dark:bg-white/[0.06] dark:hover:bg-white/10 ${className}`
+        }
       >
         {copied ? (
-          <Check className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+          <Check className={compact ? 'h-2.5 w-2.5 shrink-0 text-emerald-500' : 'h-3.5 w-3.5 shrink-0 text-emerald-500'} />
         ) : (
-          <MonitorSmartphone className="h-3.5 w-3.5 shrink-0 text-blue-500" />
+          <MonitorSmartphone className={compact ? 'h-2.5 w-2.5 shrink-0 text-blue-500' : 'h-3.5 w-3.5 shrink-0 text-blue-500'} />
         )}
         <span className="truncate">{copied ? 'Copied!' : tokenName}</span>
       </button>
